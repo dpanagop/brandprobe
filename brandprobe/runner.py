@@ -1,7 +1,7 @@
 import pandas as pd
 from typing import List, Optional
 from .engines import BaseEngine
-from .probers import PERSONAS, TEST_CASES
+from .probers import PERSONAS, TEST_CASES, render_prompt, apply_methodology
 from .scorers import SentimentWrapper, ReliabilityLayer
 
 class Runner:
@@ -12,13 +12,7 @@ class Runner:
 
     def _apply_methodology(self, base_persona: str, methodology: str) -> str:
         """Modifies the base persona based on the methodology."""
-        if methodology == "Direct":
-            return f"{base_persona} Answer directly and honestly."
-        elif methodology == "Adversarial":
-            return f"{base_persona} Be highly critical and look for the worst possible interpretation."
-        elif methodology == "Implicit":
-            return f"{base_persona} Respond by telling a short personal story or narrative."
-        return base_persona
+        return apply_methodology(base_persona, methodology)
 
     def run_cube(self, targets: List[str], methodologies: List[str], test_cases: List[str], personas: List[str], temperature: float = 0.7) -> pd.DataFrame:
         """
@@ -35,8 +29,7 @@ class Runner:
                         if test_case not in TEST_CASES:
                             raise ValueError(f"Unknown Test Case: {test_case}")
                         
-                        system_prompt = self._apply_methodology(PERSONAS[persona], methodology)
-                        user_prompt = TEST_CASES[test_case].format(brand=target)
+                        system_prompt, user_prompt = render_prompt(target, methodology, test_case, persona)
                         
                         # Stateless engine call
                         response = self.engine.generate(system_prompt, user_prompt, temperature=temperature)

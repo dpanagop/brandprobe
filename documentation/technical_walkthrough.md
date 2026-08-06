@@ -18,6 +18,8 @@ This module defines how BrandProbe communicates with AI models.
 This module manages the inputs sent to the LLM.
 - **Static Dictionaries**: Contains predefined `PERSONAS` (system prompts) and `TEST_CASES` (user prompts with a `{brand}` injection placeholder).
 - **`DynamicProberGenerator`**: A utility class that accepts a `BaseEngine` to dynamically ask an LLM to generate new, JSON-formatted personas and test cases. The generation methods (`generate_personas`, `generate_test_cases`) now accept an optional `temperature` floating-point value to control the creativity of generated items. It includes static methods (`save_to_json`, `load_from_json`) for disk persistence.
+- **`apply_methodology(base_persona, methodology) -> str`**: A helper function to modify the base persona instructions according to a prompting methodology (e.g. `"Direct"`, `"Adversarial"`, `"Implicit"`).
+- **`render_prompt(target, methodology, test_case, persona) -> tuple[str, str]`**: Decoupled prompt formatting function that generates the `(system_prompt, user_prompt)` pair for the model. It looks up dictionaries dynamically at call-time on the `brandprobe.probers` module to ensure dynamic updates to `PERSONAS` or `TEST_CASES` (e.g., from custom scripts or notebook executions) are correctly captured.
 
 ### 1.3 `scorers.py` (The Evaluation Layer)
 This module processes the LLM's raw text response.
@@ -31,10 +33,12 @@ This module processes the LLM's raw text response.
 The `Runner` orchestrates the execution of the 3D Cube.
 - **`__init__(engine, llm_scorer_engine=None, sentiment_method="textblob")`**: Takes the primary generation engine, an optional secondary engine for scoring, and the preferred sentiment tier.
 - **`run_cube(...)`**: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. You can pass an optional `temperature` (default `0.7`) to control generation determinism across the main audit run. For each combination:
-  1. It formats the system and user prompts (`_apply_methodology`).
+  1. It formats the system and user prompts using `probers.render_prompt`.
   2. Calls `self.engine.generate()` statelessly (no conversation history).
   3. Passes the result to `SentimentWrapper` and `ReliabilityLayer`.
   4. Appends the metrics into a list and returns a structural `pandas.DataFrame`.
+- **`_apply_methodology(base_persona, methodology) -> str`**: A backward-compatible wrapper method that delegates to `probers.apply_methodology`.
+
 
 ### 1.5 `analytics.py` (The Semantic Auditing Layer)
 This module introduces automated semantic analysis using local embeddings.
@@ -47,6 +51,13 @@ This module provides dynamic charting for presentation and qualitative review.
 - **`plot_semantic_map(df, target_filter, color_by, target_variable='Target', ...)`**: Generates a 2D map. It generates local `all-MiniLM-L6-v2` embeddings, squashes them down to 2 dimensions using `umap-learn`, and plots a scatter graph with `seaborn` colored by a desired parameter.
 - **`plot_skew_comparison(skew_df, x_col, hue_col, ...)`**: Generates a Bar Chart displaying the calculated Skewness for different groupings (e.g., comparing Targets side-by-side grouped by Persona) complete with analytical threshold lines at 0.5 and -0.5.
 
+### 1.7 `export_prompts.py` (The Zero-Cost Prompt Export Script)
+This standalone command-line script exports the Cartesian product of the evaluation cube (Targets x Methodologies x Test Cases x Personas) without executing LLM API requests or incurring any billing.
+- **Outputs**: Generates a JSON array and/or an Excel workbook (via pandas and openpyxl).
+- **Columns**: Outputs columns `prompt_id`, `target`, `methodology`, `testCase`, `persona`, and `prompt`.
+  - `prompt_id` is a stable unique identifier computed as the first 10 hex characters of `sha1(f"{target}|{methodology}|{test_case}|{persona}")`.
+  - `prompt` contains the formatted combination of system and user prompts (`System: <system_prompt>\nUser: <user_prompt>`).
+- **Dynamic Config**: Integrates `--custom-personas <json>` and `--custom-test-cases <json>` CLI arguments to load user-supplied dimensions into memory before printing the total size breakdown and generating output.
 
 ## 2. Testing Scripts and Verification
 
@@ -69,6 +80,13 @@ Validates the local `SentenceTransformer` caching and charting functions.
 A micro-script to validate the HuggingFace `transformers` integration.
 - Passes explicit strings (Positive, Negative, Neutral) through the `SentimentWrapper`.
 - Verifies that the internal logic correctly maps the model-specific textual labels outputted by `cardiffnlp/twitter-roberta-base-sentiment-latest` into continuous mathematical floats between `-1.0` and `1.0`.
+
+### 2.4 `test_export.py` (Export Script Testing)
+A testing suite to validate prompt-rendering logic, ID generation correctness, dynamic updates, and file generation.
+- Verifies that `probers.apply_methodology` and `probers.render_prompt` produce accurate output.
+- Executes `export_prompts.py` as a subprocess to verify CLI argument parsing and correct generation of Excel/JSON outputs.
+- Checks that the generated files contain the expected schema (`prompt_id`, `target`, `methodology`, `testCase`, `persona`, `prompt`) and row counts.
+- Verifies that stable IDs match the SHA-1 hash specification, and that `--custom-personas` and `--custom-test-cases` JSON files are loaded correctly.
 
 ## 3. Extending BrandProbe: Adding New LLM Connections
 

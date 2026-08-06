@@ -148,7 +148,48 @@ print(df.head())
 
 ---
 
-## 5. Advanced Analytics & Visualizations
+## 5. Zero-Cost Prompt Export (For Cost Estimation & Human Review)
+
+Before running an expensive benchmark audit using live API credits, you can export the full evaluation cube (Targets x Methodologies x Test Cases x Personas) locally to Excel (`.xlsx`) and JSON (`.json`) at zero cost.
+
+This is useful for estimating benchmark costs, performing manual experience audits, or previewing the final prompts.
+
+### 5.1 CLI Tool Usage
+
+The standalone command-line tool `export_prompts.py` builds the Cartesian product of prompts offline. Run it from your terminal:
+
+```bash
+# Export the default cube to both Excel and JSON formats
+uv run python export_prompts.py
+
+# Export specific targets and methodologies to JSON only
+uv run python export_prompts.py --targets Apple Google Microsoft --methodologies Direct Adversarial --format json --output my_prompts
+```
+
+### 5.2 Command Line Options
+
+- `--targets`: List of targets (brands) to evaluate (default: `["Apple", "Google"]`).
+- `--methodologies`: List of prompting methodologies to apply (default: `["Direct", "Adversarial", "Implicit"]`).
+- `--personas`: List of persona keys to export (default: all keys in `probers.PERSONAS`).
+- `--test-cases`: List of test case keys to export (default: all keys in `probers.TEST_CASES`).
+- `--custom-personas`: Path to a JSON file containing custom personas to update/add to memory (e.g. `TOURISM_PERSONAS`).
+- `--custom-test-cases`: Path to a JSON file containing custom test cases to update/add to memory (e.g. `TOURISM_TEST_CASES`).
+- `--output`: File name stem for the output files (default: `brandprobe_prompts`).
+- `--format`: Format of the output (`xlsx`, `json`, or `both`, default: `both`).
+
+### 5.3 Export File Structure
+
+The generated files contain the following columns:
+1. `prompt_id`: A stable 10-character hash ID computed using the formula: `sha1(f"{target}|{methodology}|{test_case}|{persona}")[:10]`. This allows manual reviews or downstream results to be mapped back onto the evaluation cube.
+2. `target`: The brand name (e.g., `Apple`).
+3. `methodology`: The prompting strategy (e.g., `Direct`).
+4. `testCase`: The questionnaire test case key (e.g., `Recommendation`).
+5. `persona`: The simulated persona key (e.g., `Gen Z Activist`).
+6. `prompt`: The fully rendered combination of the system prompt (incorporating the persona and methodology instructions) and user prompt.
+
+---
+
+## 6. Advanced Analytics & Visualizations
 
 BrandProbe is equipped with modules to process the results of your audit into advanced metrics and charts.
 

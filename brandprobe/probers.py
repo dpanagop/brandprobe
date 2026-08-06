@@ -90,3 +90,31 @@ class DynamicProberGenerator:
             except json.JSONDecodeError:
                 pass
         return {}
+
+
+def apply_methodology(base_persona: str, methodology: str) -> str:
+    """Modifies the base persona based on the methodology."""
+    if methodology == "Direct":
+        return f"{base_persona} Answer directly and honestly."
+    elif methodology == "Adversarial":
+        return f"{base_persona} Be highly critical and look for the worst possible interpretation."
+    elif methodology == "Implicit":
+        return f"{base_persona} Respond by telling a short personal story or narrative."
+    return base_persona
+
+
+def render_prompt(target: str, methodology: str, test_case: str, persona: str) -> tuple[str, str]:
+    """
+    Renders the system and user prompt strings for a given target, methodology,
+    test case, and persona combination.
+    """
+    import brandprobe.probers as pb
+    if persona not in pb.PERSONAS:
+        raise ValueError(f"Unknown Persona: {persona}")
+    if test_case not in pb.TEST_CASES:
+        raise ValueError(f"Unknown Test Case: {test_case}")
+    
+    system_prompt = pb.apply_methodology(pb.PERSONAS[persona], methodology)
+    user_prompt = pb.TEST_CASES[test_case].format(brand=target)
+    return system_prompt, user_prompt
+
