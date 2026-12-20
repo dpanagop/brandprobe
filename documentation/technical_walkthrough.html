@@ -57,20 +57,21 @@
         <h2>1. Architectural Overview</h2>
         <p>The framework is built around decoupled components located in the <code>brandprobe/</code> package:</p>
 
-        <h3>1.1 <code>engines.py</code> (The Communication Layer)</h3>
-        <p>This module defines how BrandProbe communicates with AI models.</p>
+        <h3>1.1 <code>engines.py</code> (The Communication &amp; Grounding Layer)</h3>
+        <p>This module defines how BrandProbe communicates with AI models and captures web-grounding metadata.</p>
         <ul>
-            <li><strong><code>BaseEngine</code></strong>: An abstract base class requiring a
-                <code>generate(system_prompt, user_prompt, max_tokens, temperature)</code> method. This enforces a
-                standard interface.
-            </li>
-            <li><strong><code>AzureOpenAIEngine</code></strong>: A concrete implementation for Azure OpenAI. It supports two authentication modes via the <code>auth_mode</code> parameter:
+            <li><strong><code>GenerationResult</code></strong>: A dataclass (<code>text: str</code>, <code>sources: list[dict[str, str]]</code>, <code>search_queries: list[str]</code>) returned by grounded and non-grounded engines alike.</li>
+            <li><strong><code>BaseEngine</code></strong>: An abstract base class requiring <code>generate(system_prompt, user_prompt, max_tokens, temperature) -&gt; str</code>, plus a backward-compatible <code>generate_with_metadata(...) -&gt; GenerationResult</code> method that defaults to wrapping <code>generate()</code>.</li>
+            <li><strong><code>AzureOpenAIEngine</code></strong>: Concrete implementation for Azure OpenAI supporting:
                 <ul>
-                    <li><strong>Microsoft Entra ID (<code>auth_mode="entra"</code>, default)</strong>: Authenticates securely using <code>DefaultAzureCredential</code> from <code>azure.identity</code> combined with a bearer token provider targeting <code>"https://cognitiveservices.azure.com/.default"</code>.</li>
-                    <li><strong>API Key (<code>auth_mode="api_key"</code>)</strong>: Authenticates using a static API key passed to the <code>api_key</code> parameter. Raises a <code>ValueError</code> if no key is provided.</li>
+                    <li><strong>Microsoft Entra ID (<code>auth_mode="entra"</code>, default)</strong> via <code>DefaultAzureCredential</code> + bearer token provider, and <strong>API Key (<code>auth_mode="api_key"</code>)</strong>.</li>
+                    <li><strong>Optional Web Search (<code>web_search=True</code>)</strong> with optional <code>user_location</code> and <code>search_context_size</code>: routes calls through the Responses API (<code>client.responses.create</code> with <code>tools=[{"type": "web_search", ...}]</code>), extracts deduplicated <code>url_citation</code> sources and <code>web_search_call</code> queries, and automatically retries without <code>temperature</code> if a model rejects it.</li>
                 </ul>
             </li>
-            <li><strong><code>OpenAIEngine</code></strong>: A concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models).</li>
+            <li><strong><code>OpenAIEngine</code></strong>: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via <code>base_url</code>), with the same optional <code>web_search</code>, <code>user_location</code>, and <code>search_context_size</code> Responses API support.</li>
+            <li><strong><code>PerplexityEngine</code></strong>: Subclass of <code>OpenAIEngine</code> targeting <code>https://api.perplexity.ai</code> (default <code>model="sonar"</code>), forwarding optional <code>user_location</code> / <code>search_context_size</code> via <code>extra_body["web_search_options"]</code> and extracting <code>search_results</code> / <code>citations</code>.</li>
+            <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code> and extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>.</li>
+            <li><strong><code>WebGroundedEngine</code></strong>: A generic search-then-answer wrapper that adds web grounding to <strong>any</strong> <code>BaseEngine</code> (such as local Ollama models). Uses DuckDuckGo (<code>ddgs</code>) by default (free, no API key), supports optional localization via <code>user_location</code> (auto-mapped to DuckDuckGo region codes like <code>"gr-el"</code>) or <code>region</code>, injects search snippets into the prompt, and accepts a custom <code>search_fn</code> for alternative search providers.</li>
         </ul>
 
         <h3>1.2 <code>probers.py</code> (The Templating & Generation Layer)</h3>
@@ -93,10 +94,10 @@
         <h3>1.3 <code>scorers.py</code> (The Evaluation Layer)</h3>
         <p>This module processes the LLM's raw text response.</p>
         <ul>
-            <li><strong><code>SentimentWrapper</code></strong>: Contains an <code>analyze(text, engine=None, method="textblob")</code> method. It defines the Sentiment Tier System:
+            <li><strong><code>SentimentWrapper</code></strong>: Contains <code>analyze(text, engine=None, method="textblob")</code> and <code>clean_text_for_scoring(text)</code> (which strips inline markdown URLs, bare URLs, and <code>[1]</code> citation markers before TextBlob/RoBERTa scoring). It defines the Sentiment Tier System:
                 <ul>
                     <li><strong>Tier 1 (<code>method="textblob"</code>)</strong>: Deterministic NLP approach using <code>TextBlob</code>. (Fastest, Local, Lexicon-based)</li>
-                    <li><strong>Tier 2 (<code>method="roberta"</code>)</strong>: Loads a local HuggingFace Pipeline <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code> via transformers. It caches the model lazily. (Recommended for local high-accuracy)</li>
+                    <li><strong>Tier 2 (<code>method="roberta"</code>)</strong>: Lazily imports <code>transformers</code> and caches <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>. Evaluates <strong>full responses</strong> via <code>_chunk_text_for_roberta()</code> (single pass up to 510 tokens; sentence-packed chunks with a 50-token sliding-window fallback for longer texts) combined via token-length-weighted averaging. Uses <code>top_k=None</code> to compute continuous expected polarity <code>P(positive) - P(negative)</code> in <code>[-1.0, 1.0]</code>. (Recommended for local high-accuracy)</li>
                     <li><strong>Tier 3 (<code>method="llm"</code>)</strong>: Uses the LLM as a "judge" (requires passing an <code>engine</code>) to extract a sentiment score between -1.0 and 1.0. (Highest nuance, API-dependent)</li>
                 </ul>
             </li>
@@ -109,17 +110,15 @@
         <p>The <code>Runner</code> orchestrates the execution of the 3D Cube.</p>
         <ul>
             <li><strong><code>__init__(engine, llm_scorer_engine=None, sentiment_method="textblob")</code></strong>: Takes the primary generation engine, an optional secondary engine for scoring, and the preferred sentiment tier.</li>
-            <li><strong><code>run_cube(...)</code></strong>: Executes a nested loop across Targets, Methodologies, Test
-                Cases, and Personas. You can pass an optional <code>temperature</code> (default <code>0.7</code>) to
-                control generation determinism across the main audit run. For each combination:
+            <li><strong><code>run_cube(..., temperature=0.7, max_tokens=250)</code></strong>: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. For each combination:
                 <ol>
-                    <li>It formats the system and user prompts using <code>probers.render_prompt</code>.</li>
-                    <li>Calls <code>self.engine.generate()</code> statelessly (no conversation history).</li>
-                    <li>Passes the result to <code>SentimentWrapper</code> and <code>ReliabilityLayer</code>.</li>
-                    <li>Appends the metrics into a list and returns a structural <code>pandas.DataFrame</code>.</li>
+                    <li>Formats the system and user prompts using <code>probers.render_prompt</code>.</li>
+                    <li>Calls <code>self.engine.generate_with_metadata()</code> statelessly (no conversation history), capturing text, cited URLs, and search queries.</li>
+                    <li>Passes the response to <code>SentimentWrapper</code> and <code>ReliabilityLayer</code>.</li>
+                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
                 </ol>
             </li>
-            <li><strong><code>_apply_methodology(base_persona, methodology) -> str</code></strong>: A backward-compatible wrapper method that delegates to <code>probers.apply_methodology</code>.</li>
+            <li><strong><code>_apply_methodology(base_persona, methodology) -&gt; str</code></strong>: A backward-compatible wrapper method that delegates to <code>probers.apply_methodology</code>.</li>
         </ul>
 
         <h3>1.5 <code>analytics.py</code> (The Semantic Auditing Layer)</h3>
@@ -198,10 +197,10 @@
         </ul>
 
         <h3>2.3 <code>test_roberta.py</code> (Sentiment Tier 2 Testing)</h3>
-        <p>A micro-script to validate the HuggingFace <code>transformers</code> integration.</p>
+        <p>A verification script to validate the HuggingFace <code>transformers</code> integration.</p>
         <ul>
-            <li>Passes explicit strings (Positive, Negative, Neutral) through the <code>SentimentWrapper</code>.</li>
-            <li>Verifies that the internal logic correctly maps the model-specific textual labels outputted by <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code> into continuous mathematical floats between <code>-1.0</code> and <code>1.0</code>.</li>
+            <li>Tests short positive, negative, and neutral strings through <code>SentimentWrapper</code>.</li>
+            <li>Verifies that full responses beyond 512 characters and beyond 510 tokens (both multi-sentence and punctuation-free sliding-window fallback) are scored without truncation using continuous <code>P(positive) - P(negative)</code> polarity.</li>
         </ul>
 
         <h3>2.4 <code>test_export.py</code> (Export Script Testing)</h3>
@@ -211,6 +210,15 @@
             <li>Executes <code>export_prompts.py</code> as a subprocess to verify CLI argument parsing and correct generation of Excel/JSON outputs.</li>
             <li>Checks that the generated files contain the expected schema (<code>prompt_id</code>, <code>target</code>, <code>methodology</code>, <code>testCase</code>, <code>persona</code>, <code>prompt</code>) and row counts.</li>
             <li>Verifies that stable IDs match the SHA-1 hash specification, and that <code>--custom-personas</code> and <code>--custom-test-cases</code> JSON files are loaded correctly.</li>
+        </ul>
+
+        <h3>2.5 <code>test_grounded.py</code> (Web-Grounded Engine Testing)</h3>
+        <p>A mock-based unit test suite verifying all web-grounded engines without incurring API calls:</p>
+        <ul>
+            <li>OpenAI and Azure OpenAI Responses API <code>web_search</code> tool construction, optional <code>user_location</code> / <code>search_context_size</code>, citation/query extraction, and automatic <code>temperature</code> fallback.</li>
+            <li><code>PerplexityEngine</code> localization (<code>extra_body</code>) and citation extraction.</li>
+            <li><code>GeminiEngine</code> Google Search tool configuration and <code>grounding_metadata</code> parsing.</li>
+            <li><code>WebGroundedEngine</code> DuckDuckGo region resolution, prompt grounding, and <code>Runner.run_cube(..., max_tokens=...)</code> metadata columns + citation URL cleaning.</li>
         </ul>
     </div>
 

@@ -14,10 +14,18 @@ class Runner:
         """Modifies the base persona based on the methodology."""
         return apply_methodology(base_persona, methodology)
 
-    def run_cube(self, targets: List[str], methodologies: List[str], test_cases: List[str], personas: List[str], temperature: float = 0.7) -> pd.DataFrame:
+    def run_cube(
+        self,
+        targets: List[str],
+        methodologies: List[str],
+        test_cases: List[str],
+        personas: List[str],
+        temperature: float = 0.7,
+        max_tokens: int = 250,
+    ) -> pd.DataFrame:
         """
         Executes the stateless 3D Cube evaluation for target x methodology x test case x persona.
-        Returns a Pandas DataFrame with the results.
+        Returns a Pandas DataFrame with the results (including grounding Sources when available).
         """
         results = []
         for target in targets:
@@ -31,8 +39,15 @@ class Runner:
                         
                         system_prompt, user_prompt = render_prompt(target, methodology, test_case, persona)
                         
-                        # Stateless engine call
-                        response = self.engine.generate(system_prompt, user_prompt, temperature=temperature)
+                        # Stateless engine call (captures grounding metadata when supported)
+                        gen_result = self.engine.generate_with_metadata(
+                            system_prompt,
+                            user_prompt,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                        )
+                        response = gen_result.text
+                        source_urls = [s["url"] for s in gen_result.sources if s.get("url")]
                         
                         # Scorer processing
                         sentiment = SentimentWrapper.analyze(
@@ -51,7 +66,10 @@ class Runner:
                             "User Prompt": user_prompt,
                             "Response": response,
                             "Sentiment": sentiment,
-                            "Is Consistent": is_consistent
+                            "Is Consistent": is_consistent,
+                            "Source Count": len(source_urls),
+                            "Sources": source_urls,
+                            "Search Queries": gen_result.search_queries,
                         })
                         
         return pd.DataFrame(results)

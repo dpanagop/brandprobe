@@ -6,13 +6,17 @@ BrandProbe is a modular framework designed for auditing LLM sentiment across mul
 
 The framework is built around decoupled components located in the `brandprobe/` package:
 
-### 1.1 `engines.py` (The Communication Layer)
-This module defines how BrandProbe communicates with AI models.
-- **`BaseEngine`**: An abstract base class requiring a `generate(system_prompt, user_prompt, max_tokens, temperature)` method. This enforces a standard interface.
-- **`AzureOpenAIEngine`**: A concrete implementation for Azure OpenAI. It supports two authentication modes via the `auth_mode` parameter:
-  - **Microsoft Entra ID (`auth_mode="entra"`, default)**: Authenticates securely using `DefaultAzureCredential` from `azure.identity` combined with a bearer token provider targeting `"https://cognitiveservices.azure.com/.default"`.
-  - **API Key (`auth_mode="api_key"`)**: Authenticates using a static API key passed to the `api_key` parameter. Raises a `ValueError` if no key is provided.
-- **`OpenAIEngine`**: A concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models).
+### 1.1 `engines.py` (The Communication & Grounding Layer)
+This module defines how BrandProbe communicates with AI models and captures web-grounding metadata.
+- **`GenerationResult`**: A dataclass (`text: str`, `sources: list[dict[str, str]]`, `search_queries: list[str]`) returned by grounded and non-grounded engines alike.
+- **`BaseEngine`**: An abstract base class requiring `generate(system_prompt, user_prompt, max_tokens, temperature) -> str`, plus a backward-compatible `generate_with_metadata(...) -> GenerationResult` method that defaults to wrapping `generate()`.
+- **`AzureOpenAIEngine`**: Concrete implementation for Azure OpenAI supporting:
+  - **Microsoft Entra ID (`auth_mode="entra"`, default)** via `DefaultAzureCredential` + bearer token provider, and **API Key (`auth_mode="api_key"`)**.
+  - **Optional Web Search (`web_search=True`)** with optional `user_location` and `search_context_size`: routes calls through the Responses API (`client.responses.create` with `tools=[{"type": "web_search", ...}]`), extracts deduplicated `url_citation` sources and `web_search_call` queries, and automatically retries without `temperature` if a model rejects it.
+- **`OpenAIEngine`**: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via `base_url`), with the same optional `web_search`, `user_location`, and `search_context_size` Responses API support.
+- **`PerplexityEngine`**: Subclass of `OpenAIEngine` targeting `https://api.perplexity.ai` (default `model="sonar"`), forwarding optional `user_location` / `search_context_size` via `extra_body["web_search_options"]` and extracting `search_results` / `citations`.
+- **`GeminiEngine`**: Wraps the `google-genai` SDK (`gemini-2.5-flash` default). When `web_search=True`, attaches `types.Tool(google_search=types.GoogleSearch())` and extracts `web_search_queries` and `grounding_chunks` from `grounding_metadata`.
+- **`WebGroundedEngine`**: A generic search-then-answer wrapper that adds web grounding to **any** `BaseEngine` (such as local Ollama models). Uses DuckDuckGo (`ddgs`) by default (free, no API key), supports optional localization via `user_location` (auto-mapped to DuckDuckGo region codes like `"gr-el"`) or `region`, injects search snippets into the prompt, and accepts a custom `search_fn` for alternative search providers.
 
 ### 1.2 `probers.py` (The Templating & Generation Layer)
 This module manages the inputs sent to the LLM.
@@ -23,20 +27,20 @@ This module manages the inputs sent to the LLM.
 
 ### 1.3 `scorers.py` (The Evaluation Layer)
 This module processes the LLM's raw text response.
-- **`SentimentWrapper`**: Contains an `analyze(text, engine=None, method="textblob")` method. It defines the Sentiment Tier System:
+- **`SentimentWrapper`**: Contains `analyze(text, engine=None, method="textblob")` and `clean_text_for_scoring(text)` (which strips inline markdown URLs, bare URLs, and `[1]` citation markers before TextBlob/RoBERTa scoring). It defines the Sentiment Tier System:
   - **Tier 1 (`method="textblob"`)**: Deterministic NLP approach using `TextBlob`. (Fastest, Local, Lexicon-based)
-  - **Tier 2 (`method="roberta"`)**: Loads a local HuggingFace Pipeline `cardiffnlp/twitter-roberta-base-sentiment-latest` via transformers. It caches the model lazily. (Recommended for local high-accuracy)
+  - **Tier 2 (`method="roberta"`)**: Lazily imports `transformers` and caches `cardiffnlp/twitter-roberta-base-sentiment-latest`. Evaluates **full responses** via `_chunk_text_for_roberta()` (single pass up to 510 tokens; sentence-packed chunks with a 50-token sliding-window fallback for longer texts) combined via token-length-weighted averaging. Uses `top_k=None` to compute continuous expected polarity `P(positive) - P(negative)` in `[-1.0, 1.0]`. (Recommended for local high-accuracy)
   - **Tier 3 (`method="llm"`)**: Uses the LLM as a "judge" (requires passing an `engine`) to extract a sentiment score between -1.0 and 1.0. (Highest nuance, API-dependent)
 - **`ReliabilityLayer`**: Provides basic heuristics (like `check_consistency`) to ensure the response isn't empty or malformed before scoring.
 
 ### 1.4 `runner.py` (The Orchestrator)
 The `Runner` orchestrates the execution of the 3D Cube.
 - **`__init__(engine, llm_scorer_engine=None, sentiment_method="textblob")`**: Takes the primary generation engine, an optional secondary engine for scoring, and the preferred sentiment tier.
-- **`run_cube(...)`**: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. You can pass an optional `temperature` (default `0.7`) to control generation determinism across the main audit run. For each combination:
-  1. It formats the system and user prompts using `probers.render_prompt`.
-  2. Calls `self.engine.generate()` statelessly (no conversation history).
-  3. Passes the result to `SentimentWrapper` and `ReliabilityLayer`.
-  4. Appends the metrics into a list and returns a structural `pandas.DataFrame`.
+- **`run_cube(..., temperature=0.7, max_tokens=250)`**: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. For each combination:
+  1. Formats the system and user prompts using `probers.render_prompt`.
+  2. Calls `self.engine.generate_with_metadata()` statelessly (no conversation history), capturing text, cited URLs, and search queries.
+  3. Passes the response to `SentimentWrapper` and `ReliabilityLayer`.
+  4. Appends the metrics (including `Source Count`, `Sources`, and `Search Queries`) into a list and returns a structured `pandas.DataFrame`.
 - **`_apply_methodology(base_persona, methodology) -> str`**: A backward-compatible wrapper method that delegates to `probers.apply_methodology`.
 
 
@@ -77,9 +81,9 @@ Validates the local `SentenceTransformer` caching and charting functions.
 - **Chart Generation**: Generates sample UMAP representations, Radar Charts, and Skew Bar Plots, saving them locally to a `test_output` directory to ensure mathematical errors (like NaN or division by zero handling) do not disrupt visual generation.
 
 ### 2.3 `test_roberta.py` (Sentiment Tier 2 Testing)
-A micro-script to validate the HuggingFace `transformers` integration.
-- Passes explicit strings (Positive, Negative, Neutral) through the `SentimentWrapper`.
-- Verifies that the internal logic correctly maps the model-specific textual labels outputted by `cardiffnlp/twitter-roberta-base-sentiment-latest` into continuous mathematical floats between `-1.0` and `1.0`.
+A verification script to validate the HuggingFace `transformers` integration.
+- Tests short positive, negative, and neutral strings through `SentimentWrapper`.
+- Verifies that full responses beyond 512 characters and beyond 510 tokens (both multi-sentence and punctuation-free sliding-window fallback) are scored without truncation using continuous `P(positive) - P(negative)` polarity.
 
 ### 2.4 `test_export.py` (Export Script Testing)
 A testing suite to validate prompt-rendering logic, ID generation correctness, dynamic updates, and file generation.
@@ -87,6 +91,13 @@ A testing suite to validate prompt-rendering logic, ID generation correctness, d
 - Executes `export_prompts.py` as a subprocess to verify CLI argument parsing and correct generation of Excel/JSON outputs.
 - Checks that the generated files contain the expected schema (`prompt_id`, `target`, `methodology`, `testCase`, `persona`, `prompt`) and row counts.
 - Verifies that stable IDs match the SHA-1 hash specification, and that `--custom-personas` and `--custom-test-cases` JSON files are loaded correctly.
+
+### 2.5 `test_grounded.py` (Web-Grounded Engine Testing)
+A mock-based unit test suite verifying all web-grounded engines without incurring API calls:
+- OpenAI and Azure OpenAI Responses API `web_search` tool construction, optional `user_location` / `search_context_size`, citation/query extraction, and automatic `temperature` fallback.
+- `PerplexityEngine` localization (`extra_body`) and citation extraction.
+- `GeminiEngine` Google Search tool configuration and `grounding_metadata` parsing.
+- `WebGroundedEngine` DuckDuckGo region resolution, prompt grounding, and `Runner.run_cube(..., max_tokens=...)` metadata columns + citation URL cleaning.
 
 ## 3. Extending BrandProbe: Adding New LLM Connections
 

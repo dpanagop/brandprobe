@@ -69,7 +69,13 @@
 
         <h3>1.1 The Generation Engine (The "Test Subject")</h3>
         <p>This is the model you want to audit.</p>
-        <pre><code class="language-python">from brandprobe import OpenAIEngine, AzureOpenAIEngine
+        <pre><code class="language-python">from brandprobe import (
+    OpenAIEngine,
+    AzureOpenAIEngine,
+    GeminiEngine,
+    PerplexityEngine,
+    WebGroundedEngine,
+)
 
 # Example 1: Standard OpenAI (e.g. GPT-4o)
 generation_engine = OpenAIEngine(api_key="sk-...", model="gpt-4o")
@@ -78,7 +84,7 @@ generation_engine = OpenAIEngine(api_key="sk-...", model="gpt-4o")
 # Assume Ollama is running locally on port 11434
 generation_engine = OpenAIEngine(api_key="ollama", base_url="http://localhost:11434/v1", model="llama3")
 
-# Example 3a: Azure OpenAI using Microsoft Entra ID (Recommended & Default)
+# Example 3a: Azure OpenAI using Microsoft Entra ID (Recommended &amp; Default)
 # Uses DefaultAzureCredential to obtain bearer tokens securely. 
 # Ensure you are logged in (e.g., via `az login` or Managed Identity in Azure).
 azure_engine_entra = AzureOpenAIEngine(
@@ -96,9 +102,48 @@ azure_engine_key = AzureOpenAIEngine(
     deployment_name="gpt-4-deployment",
     auth_mode="api_key",
     api_key="your-azure-api-key"
+)
+
+# Example 4: Google Gemini
+gemini_engine = GeminiEngine(api_key="your-gemini-key", model="gemini-2.5-flash")</code></pre>
+
+        <h3>1.2 Web-Grounded &amp; Localized Engines (Live Web Search)</h3>
+        <p>To audit how models perceive a brand using <strong>live web results</strong> (instead of training-data memory
+            alone), enable <code>web_search=True</code> or use a grounded engine. You can also pass an optional
+            <code>user_location</code> dictionary (e.g., <code>{"country": "GR", "city": "Athens"}</code>) to localize
+            search results.</p>
+        <pre><code class="language-python"># Option A: OpenAI (or AzureOpenAIEngine) via the Responses API web_search tool
+grounded_openai = OpenAIEngine(
+    api_key="sk-...",
+    model="gpt-4o-mini",
+    web_search=True,
+    user_location={"country": "GR", "city": "Athens"},  # optional
+    search_context_size="medium",                       # optional: "low", "medium", "high"
+)
+
+# Option B: Google Gemini with Google Search grounding
+grounded_gemini = GeminiEngine(
+    api_key="your-gemini-key",
+    model="gemini-2.5-flash",
+    web_search=True,
+)
+
+# Option C: Perplexity Sonar (always web-grounded)
+grounded_perplexity = PerplexityEngine(
+    api_key="pplx-...",
+    model="sonar",
+    user_location={"country": "GR"},  # optional
+)
+
+# Option D: Local Ollama (or any BaseEngine) grounded with free DuckDuckGo search
+ollama_base = OpenAIEngine(api_key="ollama", base_url="http://localhost:11434/v1", model="llama3.2")
+grounded_ollama = WebGroundedEngine(
+    engine=ollama_base,
+    max_results=5,
+    user_location={"country": "GR"},  # optional (auto-maps to DuckDuckGo region e.g. "gr-el")
 )</code></pre>
 
-        <h3>1.2 The Scoring / Judging Engine (Optional)</h3>
+        <h3>1.3 The Scoring / Judging Engine (Optional)</h3>
         <p>If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP
             (<code>TextBlob</code>), you instantiate a second engine. This is usually a highly capable model designed
             for logical reasoning or extraction.</p>
@@ -116,8 +161,13 @@ scoring_engine = OpenAIEngine(api_key="sk-...", model="gpt-4-turbo")</code></pre
 runner = Runner(engine=generation_engine, sentiment_method="textblob")</code></pre>
 
         <p><strong>Tier 2: Local AI (RoBERTa - Recommended)</strong><br>
-            This tier uses a local HuggingFace Transformer (<code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>). It offers high accuracy and nuance without sending data over an API. It caches the model automatically. Use this for production-grade local analysis.<br>
-            <em>(Requires <code>transformers</code> and <code>torch</code>)</em></p>
+            This tier uses a local HuggingFace Transformer (<code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>). It offers high accuracy and nuance without sending data over an API and caches the model automatically.</p>
+        <ul>
+            <li><strong>Full-response scoring</strong>: Responses up to 510 tokens are scored in a single pass; longer responses are automatically split along sentence boundaries (with a token sliding-window fallback) and aggregated using a token-length-weighted average.</li>
+            <li><strong>Continuous polarity</strong>: Computes expected polarity <code>P(positive) - P(negative)</code> in <code>[-1.0, 1.0]</code> so nuanced or mixed responses are scored smoothly without collapsing to <code>0.0</code>.</li>
+            <li><strong>Citation cleaning</strong>: Inline citation URLs and numeric citation markers (e.g., <code>[1]</code>) from web-grounded responses are stripped before scoring (while preserved in the raw <code>Response</code> column).</li>
+        </ul>
+        <p><em>(Requires <code>transformers</code> and <code>torch</code>, included in <code>pyproject.toml</code>)</em></p>
         <pre><code class="language-python">runner = Runner(engine=generation_engine, sentiment_method="roberta")</code></pre>
 
         <p><strong>Tier 3: LLM as a Judge (Highest Nuance)</strong><br>
@@ -176,8 +226,15 @@ target_personas = list(PERSONAS.keys())
 runner = Runner(engine=generation_engine, llm_scorer_engine=scoring_engine)
 
 # 4. Execute the framework
-# Pass a temperature override here (e.g. 0.3 for consistency)
-df = runner.run_cube(targets, methodologies, target_test_cases, target_personas, temperature=0.3)
+# Pass a temperature override (e.g. 0.3 for consistency) and max_tokens (e.g. 500 for grounded answers)
+df = runner.run_cube(
+    targets,
+    methodologies,
+    target_test_cases,
+    target_personas,
+    temperature=0.3,
+    max_tokens=500,
+)
 
 # 5. Export and Analyze
 df.to_csv("apple_google_sentiment_audit.csv", index=False)
@@ -190,6 +247,10 @@ print(df.head())</code></pre>
                     the worst. "Implicit" asks the persona to respond creatively via a narrative.</li>
                 <li><strong>Statelessness</strong>: Every row generated during <code>run_cube</code> is strictly
                     stateless. No conversational context is retained between prompts.</li>
+                <li><strong>Grounding Columns</strong>: The returned DataFrame includes <code>Source Count</code>,
+                    <code>Sources</code> (list of cited URLs), and <code>Search Queries</code>. When using a grounded
+                    engine, you can run <code>df.explode("Sources")</code> to audit which websites appear most often
+                    for each brand and how they correlate with sentiment.</li>
                 <li><strong>Data Analysis</strong>: Because the output is a standard pandas DataFrame (<code>df</code>),
                     you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment
                     heatmaps by Persona vs Target immediately after generation.</li>

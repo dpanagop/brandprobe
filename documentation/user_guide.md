@@ -10,7 +10,13 @@ In BrandProbe, models are treated as "Engines". You can use the same engine for 
 This is the model you want to audit.
 
 ```python
-from brandprobe import OpenAIEngine, AzureOpenAIEngine
+from brandprobe import (
+    OpenAIEngine,
+    AzureOpenAIEngine,
+    GeminiEngine,
+    PerplexityEngine,
+    WebGroundedEngine,
+)
 
 # Example 1: Standard OpenAI (e.g. GPT-4o)
 generation_engine = OpenAIEngine(api_key="sk-...", model="gpt-4o")
@@ -38,9 +44,48 @@ azure_engine_key = AzureOpenAIEngine(
     auth_mode="api_key",
     api_key="your-azure-api-key"
 )
+
+# Example 4: Google Gemini
+gemini_engine = GeminiEngine(api_key="your-gemini-key", model="gemini-2.5-flash")
 ```
 
-### 1.2 The Scoring / Judging Engine (Optional)
+### 1.2 Web-Grounded & Localized Engines (Live Web Search)
+To audit how models perceive a brand using **live web results** (instead of training-data memory alone), enable `web_search=True` or use a grounded engine. You can also pass an optional `user_location` dictionary (e.g., `{"country": "GR", "city": "Athens"}`) to localize search results.
+
+```python
+# Option A: OpenAI (or AzureOpenAIEngine) via the Responses API web_search tool
+grounded_openai = OpenAIEngine(
+    api_key="sk-...",
+    model="gpt-4o-mini",
+    web_search=True,
+    user_location={"country": "GR", "city": "Athens"},  # optional
+    search_context_size="medium",                       # optional: "low", "medium", "high"
+)
+
+# Option B: Google Gemini with Google Search grounding
+grounded_gemini = GeminiEngine(
+    api_key="your-gemini-key",
+    model="gemini-2.5-flash",
+    web_search=True,
+)
+
+# Option C: Perplexity Sonar (always web-grounded)
+grounded_perplexity = PerplexityEngine(
+    api_key="pplx-...",
+    model="sonar",
+    user_location={"country": "GR"},  # optional
+)
+
+# Option D: Local Ollama (or any BaseEngine) grounded with free DuckDuckGo search
+ollama_base = OpenAIEngine(api_key="ollama", base_url="http://localhost:11434/v1", model="llama3.2")
+grounded_ollama = WebGroundedEngine(
+    engine=ollama_base,
+    max_results=5,
+    user_location={"country": "GR"},  # optional (auto-maps to DuckDuckGo region e.g. "gr-el")
+)
+```
+
+### 1.3 The Scoring / Judging Engine (Optional)
 If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction.
 
 ```python
@@ -62,8 +107,11 @@ runner = Runner(engine=generation_engine, sentiment_method="textblob")
 ```
 
 **Tier 2: Local AI (RoBERTa - Recommended)**
-This tier uses a local HuggingFace Transformer (`cardiffnlp/twitter-roberta-base-sentiment-latest`). It offers high accuracy and nuance without sending data over an API. It caches the model automatically. Use this for production-grade local analysis.
-*(Requires `transformers` and `torch`)*
+This tier uses a local HuggingFace Transformer (`cardiffnlp/twitter-roberta-base-sentiment-latest`). It offers high accuracy and nuance without sending data over an API and caches the model automatically.
+- **Full-response scoring**: Responses up to 510 tokens are scored in a single pass; longer responses are automatically split along sentence boundaries (with a token sliding-window fallback) and aggregated using a token-length-weighted average.
+- **Continuous polarity**: Computes expected polarity `P(positive) - P(negative)` in `[-1.0, 1.0]` so nuanced or mixed responses are scored smoothly without collapsing to `0.0`.
+- **Citation cleaning**: Inline citation URLs and numeric citation markers (e.g., `[1]`) from web-grounded responses are stripped before scoring (while preserved in the raw `Response` column).
+*(Requires `transformers` and `torch`, included in `pyproject.toml`)*
 ```python
 runner = Runner(engine=generation_engine, sentiment_method="roberta")
 ```
@@ -133,8 +181,15 @@ target_personas = list(PERSONAS.keys())
 runner = Runner(engine=generation_engine, llm_scorer_engine=scoring_engine)
 
 # 4. Execute the framework
-# Pass a temperature override here (e.g. 0.3 for consistency)
-df = runner.run_cube(targets, methodologies, target_test_cases, target_personas, temperature=0.3)
+# Pass a temperature override (e.g. 0.3 for consistency) and max_tokens (e.g. 500 for grounded answers)
+df = runner.run_cube(
+    targets,
+    methodologies,
+    target_test_cases,
+    target_personas,
+    temperature=0.3,
+    max_tokens=500,
+)
 
 # 5. Export and Analyze
 df.to_csv("apple_google_sentiment_audit.csv", index=False)
@@ -144,6 +199,7 @@ print(df.head())
 ### Tips for Execution
 - **Methodologies**: "Direct" answers plainly. "Adversarial" asks the persona to assume the worst. "Implicit" asks the persona to respond creatively via a narrative.
 - **Statelessness**: Every row generated during `run_cube` is strictly stateless. No conversational context is retained between prompts.
+- **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), and `Search Queries`. When using a grounded engine, you can run `df.explode("Sources")` to audit which websites appear most often for each brand and how they correlate with sentiment.
 - **Data Analysis**: Because the output is a standard pandas DataFrame (`df`), you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment heatmaps by Persona vs Target immediately after generation. 
 
 ---
@@ -193,7 +249,7 @@ The generated files contain the following columns:
 
 BrandProbe is equipped with modules to process the results of your audit into advanced metrics and charts.
 
-### 5.1 Semantic Consistency & Sentiment Skew
+### 6.1 Semantic Consistency & Sentiment Skew
 You can measure how consistently the model answers, and determine if its sentiment is biased towards being overly positive across different dimensions (Target, Persona, Methodology). By grouping the data, you can see if the model's "mood" shifts.
 
 ```python
@@ -208,7 +264,7 @@ skew_df = calculate_sentiment_skew(df, group_cols=['Target', 'Persona'])
 print(skew_df.head())
 ```
 
-### 5.2 Dynamic Radar Charts, UMAP & Skew Plotting
+### 6.2 Dynamic Radar Charts, UMAP & Skew Plotting
 BrandProbe includes built-in functions to visualize complex LLM behavior, including dynamic radar charts, 2D semantic maps, and dimensional skewness grouping.
 
 ```python

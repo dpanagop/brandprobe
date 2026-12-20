@@ -27,10 +27,10 @@ uv run python -m ipykernel install --user --name=brandprobe --display-name "Pyth
 ## 🏗️ Architecture
 
 The package is divided into several clear, modular components under `brandprobe/`:
-- **`engines.py`**: Contains `BaseEngine` and wrappers for Azure OpenAI and standardized OpenAI (Ollama-compatible) models.
-- **`probers.py`**: A library of f-string templates containing the predefined `PERSONAS` and `TEST_CASES`.
-- **`scorers.py`**: Evaluation logic containing `SentimentWrapper` (TextBlob, RoBERTA, LLM-based polarity) and `ReliabilityLayer` (Consistency/Hallucination checks).
-- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame.
+- **`engines.py`**: Contains `BaseEngine`, `GenerationResult`, and wrappers for Azure OpenAI, OpenAI (Ollama-compatible), Perplexity (`PerplexityEngine`), Google Gemini (`GeminiEngine`), and a generic DuckDuckGo grounding wrapper (`WebGroundedEngine`) for local/custom models.
+- **`probers.py`**: A library of f-string templates containing the predefined `PERSONAS` and `TEST_CASES`, plus `DynamicProberGenerator`.
+- **`scorers.py`**: Evaluation logic containing `SentimentWrapper` (TextBlob, full-response chunked RoBERTa, and LLM-based polarity, with automatic citation URL cleaning) and `ReliabilityLayer` (Consistency/Hallucination checks).
+- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame (including `Source Count`, `Sources`, and `Search Queries` when using grounded engines).
 
 ## 💻 Usage
 
@@ -94,6 +94,35 @@ df = runner.run_cube(targets, methodologies, test_cases, personas)
 
 # View results
 print(df.head())
+```
+
+### Web-Grounded & Localized Auditing
+
+BrandProbe supports live web-search grounding across OpenAI / Azure OpenAI (Responses API), Google Gemini (Google Search), Perplexity (`sonar`), and local models like Ollama (via free DuckDuckGo search). Grounded runs automatically populate `Source Count`, `Sources`, and `Search Queries` columns in the output DataFrame:
+
+```python
+from brandprobe import OpenAIEngine, GeminiEngine, PerplexityEngine, WebGroundedEngine, Runner
+
+# 1. OpenAI (or AzureOpenAIEngine) with web search + optional country/city localization
+engine = OpenAIEngine(
+    api_key=api_key,
+    model="gpt-4o-mini",
+    web_search=True,
+    user_location={"country": "GR", "city": "Athens"},  # optional
+)
+
+# 2. Google Gemini with live Google Search grounding
+# engine = GeminiEngine(api_key=gemini_key, model="gemini-2.5-flash", web_search=True)
+
+# 3. Perplexity Sonar (always web-grounded)
+# engine = PerplexityEngine(api_key=pplx_key, model="sonar", user_location={"country": "GR"})
+
+# 4. Local Ollama model grounded via DuckDuckGo (free, no API key needed)
+# ollama = OpenAIEngine(api_key="ollama", base_url="http://localhost:11434/v1", model="llama3.2")
+# engine = WebGroundedEngine(engine=ollama, max_results=5, user_location={"country": "GR"})
+
+runner = Runner(engine, sentiment_method="roberta")
+df = runner.run_cube(targets, methodologies, test_cases, personas, max_tokens=500)
 ```
 
 ---
