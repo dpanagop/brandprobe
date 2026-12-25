@@ -15,8 +15,12 @@ This module defines how BrandProbe communicates with AI models and captures web-
   - **Optional Web Search (`web_search=True`)** with optional `user_location` and `search_context_size`: routes calls through the Responses API (`client.responses.create` with `tools=[{"type": "web_search", ...}]`), extracts deduplicated `url_citation` sources and `web_search_call` queries, and automatically retries without `temperature` if a model rejects it.
 - **`OpenAIEngine`**: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via `base_url`), with the same optional `web_search`, `user_location`, and `search_context_size` Responses API support.
 - **`PerplexityEngine`**: Subclass of `OpenAIEngine` targeting `https://api.perplexity.ai` (default `model="sonar"`), forwarding optional `user_location` / `search_context_size` via `extra_body["web_search_options"]` and extracting `search_results` / `citations`.
-- **`GeminiEngine`**: Wraps the `google-genai` SDK (`gemini-2.5-flash` default). When `web_search=True`, attaches `types.Tool(google_search=types.GoogleSearch())` and extracts `web_search_queries` and `grounding_chunks` from `grounding_metadata`.
-- **`WebGroundedEngine`**: A generic search-then-answer wrapper that adds web grounding to **any** `BaseEngine` (such as local Ollama models). Uses DuckDuckGo (`ddgs`) by default (free, no API key), supports optional localization via `user_location` (auto-mapped to DuckDuckGo region codes like `"gr-el"`) or `region`, injects search snippets into the prompt, and accepts a custom `search_fn` for alternative search providers.
+- **`GeminiEngine`**: Wraps the `google-genai` SDK (`gemini-2.5-flash` default). When `web_search=True`, attaches `types.Tool(google_search=types.GoogleSearch())`, extracts `web_search_queries` and `grounding_chunks` from `grounding_metadata`, and optionally resolves Google redirect URLs via `resolve_redirects=True`.
+- **`AnthropicEngine`**: Wraps the `anthropic` SDK (`claude-sonnet-4-5` default). When `web_search=True`, attaches Anthropic's `web_search_20250305` server tool (with optional `user_location` and `max_uses`), and extracts inline citation URLs/titles (with `web_search_tool_result` fallback) and `server_tool_use` search queries.
+- **`WebGroundedEngine`**: A generic search-then-answer wrapper that adds web grounding to **any** `BaseEngine` (such as local Ollama models) using `ddgs` (free, no API key):
+  - **Keyword distillation (`distill_query=True`)**: Strips conversational boilerplate into concise keyword search queries while preserving capitalized entity/brand names.
+  - **Script-aware localization**: Normalizes legacy `"wt-wt"` to `"us-en"`; for English prompts with `user_location` (e.g., `{"country": "GR"}`), keeps `region="us-en"` and appends the country/city name so English results aren't blocked by non-English language filters, while switching automatically to native regions (e.g., `"gr-el"`) when the prompt uses non-Latin script.
+  - **Resilient backend chain & caching (`cache_searches=True`)**: Tries `backend="duckduckgo"` (with `"yahoo"` and DuckDuckGo's JSON `ddgs.news()` fallback when HTML scraping returns HTTP 202), unwraps `/RU=.../RK=` redirect URLs, caches identical queries across personas/methodologies, falls back gracefully to ungrounded generation on network failure, and accepts a custom `search_fn`.
 
 ### 1.2 `probers.py` (The Templating & Generation Layer)
 This module manages the inputs sent to the LLM.
@@ -40,7 +44,7 @@ The `Runner` orchestrates the execution of the 3D Cube.
   1. Formats the system and user prompts using `probers.render_prompt`.
   2. Calls `self.engine.generate_with_metadata()` statelessly (no conversation history), capturing text, cited URLs, and search queries.
   3. Passes the response to `SentimentWrapper` and `ReliabilityLayer`.
-  4. Appends the metrics (including `Source Count`, `Sources`, and `Search Queries`) into a list and returns a structured `pandas.DataFrame`.
+  4. Appends the metrics (including `Source Count`, `Sources`, `Source Titles`, and `Search Queries`) into a list and returns a structured `pandas.DataFrame`.
 - **`_apply_methodology(base_persona, methodology) -> str`**: A backward-compatible wrapper method that delegates to `probers.apply_methodology`.
 
 
@@ -62,6 +66,11 @@ This standalone command-line script exports the Cartesian product of the evaluat
   - `prompt_id` is a stable unique identifier computed as the first 10 hex characters of `sha1(f"{target}|{methodology}|{test_case}|{persona}")`.
   - `prompt` contains the formatted combination of system and user prompts (`System: <system_prompt>\nUser: <user_prompt>`).
 - **Dynamic Config**: Integrates `--custom-personas <json>` and `--custom-test-cases <json>` CLI arguments to load user-supplied dimensions into memory before printing the total size breakdown and generating output.
+
+### 1.8 `pyproject.toml` (Flat-Layout Editable Packaging)
+BrandProbe uses a flat repository layout (`brandprobe/` at the repository root alongside `notebooks/`, `test_output/`, and standalone scripts). To allow clean editable installs (`uv sync` and `uv add --editable <path>` from external `uv` projects) without flat-layout discovery conflicts:
+- **`[build-system]`**: Uses `setuptools>=61.0` with `build-backend = "setuptools.build_meta"`.
+- **`[tool.setuptools.packages.find]`**: Sets `include = ["brandprobe*"]` and `namespaces = false`, ensuring only the `brandprobe` package is packaged while `notebooks/`, `test_output/`, and root scripts are excluded.
 
 ## 2. Testing Scripts and Verification
 
@@ -96,8 +105,9 @@ A testing suite to validate prompt-rendering logic, ID generation correctness, d
 A mock-based unit test suite verifying all web-grounded engines without incurring API calls:
 - OpenAI and Azure OpenAI Responses API `web_search` tool construction, optional `user_location` / `search_context_size`, citation/query extraction, and automatic `temperature` fallback.
 - `PerplexityEngine` localization (`extra_body`) and citation extraction.
-- `GeminiEngine` Google Search tool configuration and `grounding_metadata` parsing.
-- `WebGroundedEngine` DuckDuckGo region resolution, prompt grounding, and `Runner.run_cube(..., max_tokens=...)` metadata columns + citation URL cleaning.
+- `GeminiEngine` Google Search tool configuration, `grounding_metadata` parsing, and optional redirect URL resolution (`resolve_redirects=True`).
+- `AnthropicEngine` `web_search_20250305` tool configuration (`user_location`, `max_uses`), citation parsing, and `server_tool_use` search query extraction.
+- `WebGroundedEngine` query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and `Runner.run_cube(..., max_tokens=...)` metadata columns (`Source Count`, `Sources`, `Source Titles`, `Search Queries`) + citation URL cleaning.
 
 ## 3. Extending BrandProbe: Adding New LLM Connections
 

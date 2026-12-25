@@ -1,3 +1,7 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "brandprobe"
 version = "1.0.0"
@@ -8,6 +12,7 @@ authors = [
 ]
 requires-python = ">=3.12"
 dependencies = [
+    "anthropic>=2.25.0",
     "azure-identity>=1.25.3",
     "ddgs>=9.16.1",
     "google-genai>=3.12.0",
@@ -26,3 +31,7 @@ dependencies = [
     "transformers>=5.2.0",
     "umap-learn>=0.5.11",
 ]
+
+[tool.setuptools.packages.find]
+include = ["brandprobe*"]
+namespaces = false

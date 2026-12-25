@@ -1,5 +1,7 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import time
+import warnings
 from typing import Optional, Dict, Any, List, Callable
 from openai import OpenAI, AzureOpenAI, BadRequestError
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
@@ -347,6 +349,28 @@ class PerplexityEngine(OpenAIEngine):
         return GenerationResult(text=content, sources=sources)
 
 
+def _resolve_redirect_url(url: str, timeout: float = 5.0) -> str:
+    """
+    Follows HTTP redirects to resolve grounding redirect URLs (such as Gemini's
+    vertexaisearch.cloud.google.com/grounding-api-redirect/... links) into their
+    final destination URL. Returns the original URL if resolution fails.
+    """
+    if not url or "grounding-api-redirect" not in url:
+        return url
+
+    try:
+        import httpx
+
+        with httpx.Client(follow_redirects=True, timeout=timeout) as http_client:
+            resp = http_client.head(url)
+            if resp.status_code == 405:
+                with http_client.stream("GET", url) as get_resp:
+                    return str(get_resp.url)
+            return str(resp.url)
+    except Exception:
+        return url
+
+
 class GeminiEngine(BaseEngine):
     """Google Gemini engine with optional Google Search grounding."""
 
@@ -355,6 +379,8 @@ class GeminiEngine(BaseEngine):
         api_key: Optional[str] = None,
         model: str = "gemini-2.5-flash",
         web_search: bool = False,
+        resolve_redirects: bool = False,
+        redirect_timeout: float = 5.0,
     ):
         try:
             from google import genai
@@ -366,6 +392,8 @@ class GeminiEngine(BaseEngine):
         self.client = genai.Client(api_key=api_key) if api_key else genai.Client()
         self.model = model
         self.web_search = web_search
+        self.resolve_redirects = resolve_redirects
+        self.redirect_timeout = redirect_timeout
 
     def generate_with_metadata(
         self,
@@ -411,11 +439,120 @@ class GeminiEngine(BaseEngine):
                     if web is not None:
                         url = _get_field(web, "uri", "") or _get_field(web, "url", "")
                         title = _get_field(web, "title", "") or ""
+                        if url and self.resolve_redirects:
+                            url = _resolve_redirect_url(url, timeout=self.redirect_timeout)
                         if url and url not in seen_urls:
                             seen_urls.add(url)
                             sources.append({"title": title, "url": url})
 
         return GenerationResult(text=text, sources=sources, search_queries=search_queries)
+
+    def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
+        return self.generate_with_metadata(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        ).text
+
+
+class AnthropicEngine(BaseEngine):
+    """Anthropic Claude engine with optional native web search grounding."""
+
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        model: str = "claude-sonnet-4-5",
+        web_search: bool = False,
+        user_location: Optional[Dict[str, str]] = None,
+        max_uses: Optional[int] = None,
+    ):
+        try:
+            from anthropic import Anthropic
+        except ImportError as exc:
+            raise ImportError(
+                "anthropic is required for AnthropicEngine. Install it with `uv add anthropic`."
+            ) from exc
+
+        self.client = Anthropic(api_key=api_key) if api_key else Anthropic()
+        self.model = model
+        self.web_search = web_search
+        self.user_location = user_location
+        self.max_uses = max_uses
+
+    def _build_web_search_tool(self) -> Dict[str, Any]:
+        tool: Dict[str, Any] = {
+            "type": "web_search_20250305",
+            "name": "web_search",
+        }
+        if self.max_uses is not None:
+            tool["max_uses"] = self.max_uses
+        if self.user_location:
+            loc = dict(self.user_location)
+            loc.setdefault("type", "approximate")
+            tool["user_location"] = loc
+        return tool
+
+    def generate_with_metadata(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 250,
+        temperature: float = 0.7,
+    ) -> GenerationResult:
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        if self.web_search:
+            kwargs["tools"] = [self._build_web_search_tool()]
+
+        response = self.client.messages.create(**kwargs)
+
+        text_parts: List[str] = []
+        sources: List[Dict[str, str]] = []
+        seen_urls: set[str] = set()
+        fallback_sources: List[Dict[str, str]] = []
+        seen_fallback_urls: set[str] = set()
+        search_queries: List[str] = []
+        seen_queries: set[str] = set()
+
+        for block in _get_field(response, "content", None) or []:
+            block_type = _get_field(block, "type", "")
+
+            if block_type == "text":
+                block_text = _get_field(block, "text", "")
+                if block_text:
+                    text_parts.append(block_text)
+                for citation in _get_field(block, "citations", None) or []:
+                    url = _get_field(citation, "url", "")
+                    title = _get_field(citation, "title", "") or ""
+                    if url and url not in seen_urls:
+                        seen_urls.add(url)
+                        sources.append({"title": title, "url": url})
+
+            elif block_type == "server_tool_use" and _get_field(block, "name", "") == "web_search":
+                tool_input = _get_field(block, "input", None)
+                if tool_input is not None:
+                    query = _get_field(tool_input, "query", "")
+                    if query and query not in seen_queries:
+                        seen_queries.add(query)
+                        search_queries.append(query)
+
+            elif block_type == "web_search_tool_result":
+                for result_item in _get_field(block, "content", None) or []:
+                    url = _get_field(result_item, "url", "")
+                    title = _get_field(result_item, "title", "") or ""
+                    if url and url not in seen_fallback_urls:
+                        seen_fallback_urls.add(url)
+                        fallback_sources.append({"title": title, "url": url})
+
+        final_sources = sources if sources else fallback_sources
+        return GenerationResult(
+            text="".join(text_parts),
+            sources=final_sources,
+            search_queries=search_queries,
+        )
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
         return self.generate_with_metadata(
@@ -440,20 +577,104 @@ _COUNTRY_TO_DDG_REGION: Dict[str, str] = {
     "IN": "in-en",
 }
 
+_COUNTRY_NAMES: Dict[str, str] = {
+    "GR": "Greece",
+    "DE": "Germany",
+    "FR": "France",
+    "ES": "Spain",
+    "IT": "Italy",
+    "NL": "Netherlands",
+    "JP": "Japan",
+    "BR": "Brazil",
+}
 
-def _resolve_ddg_region(region: Optional[str], user_location: Optional[Dict[str, str]]) -> str:
-    """Resolves a DuckDuckGo region string from explicit `region` or `user_location`."""
+_CONVERSATIONAL_STOPWORDS: set[str] = {
+    "a", "an", "and", "are", "as", "at", "be", "briefly", "by", "colleagues",
+    "come", "do", "does", "explain", "feel", "first", "for", "friends", "from",
+    "have", "hear", "how", "i", "if", "in", "into", "involved", "is", "it",
+    "its", "me", "mind", "my", "not", "of", "on", "or", "our", "please", "see",
+    "short", "tell", "that", "the", "their", "them", "they", "think", "this",
+    "three", "to", "us", "view", "was", "we", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would", "you", "your", "adjectives",
+    "affect",
+}
+
+
+def _has_non_latin_script(text: str) -> bool:
+    """Returns True if text contains non-ASCII alphabetic characters (e.g. Greek, Cyrillic, CJK)."""
+    return any(ord(ch) > 127 and ch.isalpha() for ch in text)
+
+
+def _distill_search_query(user_prompt: str) -> str:
+    """
+    Converts a conversational BrandProbe test-case question into a concise keyword
+    search query suitable for web search engines.
+    """
+    import re
+
+    # Split into sentences first so sentence-initial words like "Why" or "Explain"
+    # are not mistaken for capitalized brand names.
+    sentences = [s.strip() for s in re.split(r"[.!?]+", user_prompt) if s.strip()]
+    kept: List[str] = []
+    for sent in sentences:
+        tokens = re.findall(r"[\w'-]+", sent, flags=re.UNICODE)
+        for idx, tok in enumerate(tokens):
+            low = tok.lower().strip("'-")
+            if not low:
+                continue
+            is_mid_proper = idx > 0 and tok[0].isupper()
+            if is_mid_proper or low not in _CONVERSATIONAL_STOPWORDS:
+                kept.append(tok)
+
+    if not kept:
+        return user_prompt.strip()
+    if len(kept) <= 2 and not _has_non_latin_script(user_prompt):
+        kept.append("reviews")
+    return " ".join(kept[:10])
+
+
+def _unwrap_search_url(url: str) -> str:
+    """Unwraps Yahoo redirect URLs (`/RU=<encoded_url>/RK=...`) when present."""
+    if "/RU=" in url:
+        from urllib.parse import unquote_plus
+
+        tail = url.split("/RU=", 1)[1]
+        return unquote_plus(tail.split("/RK=", 1)[0].split("/RS=", 1)[0])
+    return url
+
+
+def _resolve_ddg_region(
+    region: Optional[str],
+    user_location: Optional[Dict[str, str]],
+    query: str = "",
+) -> str:
+    """
+    Resolves a valid `ddgs` v9 `<country>-<lang>` region string.
+    Avoids legacy `'wt-wt'` (invalid in `ddgs` v9) and avoids forcing non-English
+    language filters when the search query itself is written in English.
+    """
     if region:
-        return region
+        return "us-en" if region.lower() == "wt-wt" else region
     if user_location:
         country = (user_location.get("country") or "").strip().upper()
-        if country in _COUNTRY_TO_DDG_REGION:
-            return _COUNTRY_TO_DDG_REGION[country]
-    return "wt-wt"
+        mapped = _COUNTRY_TO_DDG_REGION.get(country)
+        if mapped:
+            _c, lang = mapped.split("-", 1)
+            # Only apply non-English language filter when the query uses non-Latin script
+            if lang == "en" or _has_non_latin_script(query):
+                return mapped
+    return "us-en"
 
 
-def _default_ddg_search(query: str, max_results: int = 5, region: str = "wt-wt") -> List[Dict[str, str]]:
-    """Runs a free web search via DuckDuckGo (`ddgs`) and normalizes results."""
+def _default_ddg_search(
+    query: str,
+    max_results: int = 5,
+    region: str = "us-en",
+    timeout: int = 15,
+    backend: str = "duckduckgo",
+    max_retries: int = 2,
+) -> List[Dict[str, str]]:
+    """Runs a free web search via DuckDuckGo (`ddgs`) with retries and timeout fallback."""
     try:
         from ddgs import DDGS
     except ImportError:
@@ -465,10 +686,55 @@ def _default_ddg_search(query: str, max_results: int = 5, region: str = "wt-wt")
                 "Install it with `uv add ddgs`."
             ) from exc
 
-    raw_results = DDGS().text(query, region=region, max_results=max_results) or []
+    if region.lower() == "wt-wt":
+        region = "us-en"
+
+    backends_to_try = [backend, "yahoo"] if backend == "duckduckgo" else [backend, "duckduckgo"]
+    last_err: Optional[Exception] = None
+    raw_results: List[Dict[str, Any]] = []
+
+    ddgs = DDGS(timeout=timeout)
+    for current_backend in backends_to_try:
+        try:
+            try:
+                raw_results = (
+                    ddgs.text(query, region=region, max_results=max_results, backend=current_backend)
+                    or []
+                )
+            except TypeError:
+                raw_results = ddgs.text(query, region=region, max_results=max_results) or []
+            if raw_results:
+                last_err = None
+                break
+        except Exception as exc:
+            last_err = exc
+
+    # Fallback to DuckDuckGo's JSON news/articles endpoint when HTML text scrapers
+    # are rate-limited (e.g. html.duckduckgo.com HTTP 202) or return empty results.
+    if not raw_results and hasattr(ddgs, "news"):
+        for attempt in range(max_retries):
+            try:
+                raw_results = ddgs.news(query, region=region, max_results=max_results) or []
+                if raw_results:
+                    last_err = None
+                    break
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 < max_retries:
+                    time.sleep(1.0 * (attempt + 1))
+
+    if last_err is not None and not raw_results:
+        warnings.warn(
+            f"WebGroundedEngine search failed for query {query!r}: {last_err}. "
+            "Falling back to ungrounded generation for this prompt.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return []
+
     normalized: List[Dict[str, str]] = []
     for item in raw_results:
-        url = item.get("href") or item.get("url") or ""
+        url = _unwrap_search_url(item.get("href") or item.get("url") or "")
         title = item.get("title") or ""
         snippet = item.get("body") or item.get("snippet") or ""
         if url:
@@ -489,19 +755,40 @@ class WebGroundedEngine(BaseEngine):
         region: Optional[str] = None,
         user_location: Optional[Dict[str, str]] = None,
         search_fn: Optional[Callable[[str, int, str], List[Dict[str, str]]]] = None,
+        timeout: int = 15,
+        backend: str = "duckduckgo",
+        cache_searches: bool = True,
+        distill_query: bool = True,
     ):
         self.engine = engine
         self.max_results = max_results
         self.region = region
         self.user_location = user_location
-        self.search_fn = search_fn or _default_ddg_search
+        self.timeout = timeout
+        self.backend = backend
+        self.cache_searches = cache_searches
+        self.distill_query = distill_query
+        self._search_cache: Dict[tuple[str, int, str], List[Dict[str, str]]] = {}
+        self.search_fn = search_fn or (
+            lambda q, n, r: _default_ddg_search(
+                q, max_results=n, region=r, timeout=self.timeout, backend=self.backend
+            )
+        )
 
     def _build_search_query(self, user_prompt: str) -> str:
-        query = user_prompt.strip()
+        query = _distill_search_query(user_prompt) if self.distill_query else user_prompt.strip()
         if self.user_location:
+            country_code = (self.user_location.get("country") or "").strip().upper()
             city = (self.user_location.get("city") or "").strip()
             if city and city.lower() not in query.lower():
                 query = f"{query} {city}"
+            elif (
+                not self.region
+                and country_code in _COUNTRY_NAMES
+                and not _has_non_latin_script(query)
+                and _COUNTRY_NAMES[country_code].lower() not in query.lower()
+            ):
+                query = f"{query} {_COUNTRY_NAMES[country_code]}"
         return query
 
     def generate_with_metadata(
@@ -512,8 +799,15 @@ class WebGroundedEngine(BaseEngine):
         temperature: float = 0.7,
     ) -> GenerationResult:
         query = self._build_search_query(user_prompt)
-        resolved_region = _resolve_ddg_region(self.region, self.user_location)
-        hits = self.search_fn(query, self.max_results, resolved_region) or []
+        resolved_region = _resolve_ddg_region(self.region, self.user_location, query=query)
+        cache_key = (query, self.max_results, resolved_region)
+
+        if self.cache_searches and cache_key in self._search_cache:
+            hits = self._search_cache[cache_key]
+        else:
+            hits = self.search_fn(query, self.max_results, resolved_region) or []
+            if self.cache_searches and hits:
+                self._search_cache[cache_key] = hits
 
         sources: List[Dict[str, str]] = []
         seen_urls: set[str] = set()

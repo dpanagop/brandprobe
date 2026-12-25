@@ -70,8 +70,15 @@
             </li>
             <li><strong><code>OpenAIEngine</code></strong>: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via <code>base_url</code>), with the same optional <code>web_search</code>, <code>user_location</code>, and <code>search_context_size</code> Responses API support.</li>
             <li><strong><code>PerplexityEngine</code></strong>: Subclass of <code>OpenAIEngine</code> targeting <code>https://api.perplexity.ai</code> (default <code>model="sonar"</code>), forwarding optional <code>user_location</code> / <code>search_context_size</code> via <code>extra_body["web_search_options"]</code> and extracting <code>search_results</code> / <code>citations</code>.</li>
-            <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code> and extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>.</li>
-            <li><strong><code>WebGroundedEngine</code></strong>: A generic search-then-answer wrapper that adds web grounding to <strong>any</strong> <code>BaseEngine</code> (such as local Ollama models). Uses DuckDuckGo (<code>ddgs</code>) by default (free, no API key), supports optional localization via <code>user_location</code> (auto-mapped to DuckDuckGo region codes like <code>"gr-el"</code>) or <code>region</code>, injects search snippets into the prompt, and accepts a custom <code>search_fn</code> for alternative search providers.</li>
+            <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code>, extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>, and optionally resolves Google redirect URLs via <code>resolve_redirects=True</code>.</li>
+            <li><strong><code>AnthropicEngine</code></strong>: Wraps the <code>anthropic</code> SDK (<code>claude-sonnet-4-5</code> default). When <code>web_search=True</code>, attaches Anthropic's <code>web_search_20250305</code> server tool (with optional <code>user_location</code> and <code>max_uses</code>), and extracts inline citation URLs/titles (with <code>web_search_tool_result</code> fallback) and <code>server_tool_use</code> search queries.</li>
+            <li><strong><code>WebGroundedEngine</code></strong>: A generic search-then-answer wrapper that adds web grounding to <strong>any</strong> <code>BaseEngine</code> (such as local Ollama models) using <code>ddgs</code> (free, no API key):
+                <ul>
+                    <li><strong>Keyword distillation (<code>distill_query=True</code>)</strong>: Strips conversational boilerplate into concise keyword search queries while preserving capitalized entity/brand names.</li>
+                    <li><strong>Script-aware localization</strong>: Normalizes legacy <code>"wt-wt"</code> to <code>"us-en"</code>; for English prompts with <code>user_location</code> (e.g., <code>{"country": "GR"}</code>), keeps <code>region="us-en"</code> and appends the country/city name so English results aren't blocked by non-English language filters, while switching automatically to native regions (e.g., <code>"gr-el"</code>) when the prompt uses non-Latin script.</li>
+                    <li><strong>Resilient backend chain &amp; caching (<code>cache_searches=True</code>)</strong>: Tries <code>backend="duckduckgo"</code> (with <code>"yahoo"</code> and DuckDuckGo's JSON <code>ddgs.news()</code> fallback when HTML scraping returns HTTP 202), unwraps <code>/RU=.../RK=</code> redirect URLs, caches identical queries across personas/methodologies, falls back gracefully to ungrounded generation on network failure, and accepts a custom <code>search_fn</code>.</li>
+                </ul>
+            </li>
         </ul>
 
         <h3>1.2 <code>probers.py</code> (The Templating & Generation Layer)</h3>
@@ -115,7 +122,7 @@
                     <li>Formats the system and user prompts using <code>probers.render_prompt</code>.</li>
                     <li>Calls <code>self.engine.generate_with_metadata()</code> statelessly (no conversation history), capturing text, cited URLs, and search queries.</li>
                     <li>Passes the response to <code>SentimentWrapper</code> and <code>ReliabilityLayer</code>.</li>
-                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
+                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
                 </ol>
             </li>
             <li><strong><code>_apply_methodology(base_persona, methodology) -&gt; str</code></strong>: A backward-compatible wrapper method that delegates to <code>probers.apply_methodology</code>.</li>
@@ -167,6 +174,13 @@
             </li>
             <li><strong>Dynamic Config</strong>: Integrates <code>--custom-personas &lt;json&gt;</code> and <code>--custom-test-cases &lt;json&gt;</code> CLI arguments to load user-supplied dimensions into memory before printing the total size breakdown and generating output.</li>
         </ul>
+
+        <h3>1.8 <code>pyproject.toml</code> (Flat-Layout Editable Packaging)</h3>
+        <p>BrandProbe uses a flat repository layout (<code>brandprobe/</code> at the repository root alongside <code>notebooks/</code>, <code>test_output/</code>, and standalone scripts). To allow clean editable installs (<code>uv sync</code> and <code>uv add --editable &lt;path&gt;</code> from external <code>uv</code> projects) without flat-layout discovery conflicts:</p>
+        <ul>
+            <li><strong><code>[build-system]</code></strong>: Uses <code>setuptools&gt;=61.0</code> with <code>build-backend = "setuptools.build_meta"</code>.</li>
+            <li><strong><code>[tool.setuptools.packages.find]</code></strong>: Sets <code>include = ["brandprobe*"]</code> and <code>namespaces = false</code>, ensuring only the <code>brandprobe</code> package is packaged while <code>notebooks/</code>, <code>test_output/</code>, and root scripts are excluded.</li>
+        </ul>
     </div>
 
     <div class="section">
@@ -217,8 +231,9 @@
         <ul>
             <li>OpenAI and Azure OpenAI Responses API <code>web_search</code> tool construction, optional <code>user_location</code> / <code>search_context_size</code>, citation/query extraction, and automatic <code>temperature</code> fallback.</li>
             <li><code>PerplexityEngine</code> localization (<code>extra_body</code>) and citation extraction.</li>
-            <li><code>GeminiEngine</code> Google Search tool configuration and <code>grounding_metadata</code> parsing.</li>
-            <li><code>WebGroundedEngine</code> DuckDuckGo region resolution, prompt grounding, and <code>Runner.run_cube(..., max_tokens=...)</code> metadata columns + citation URL cleaning.</li>
+            <li><code>GeminiEngine</code> Google Search tool configuration, <code>grounding_metadata</code> parsing, and optional redirect URL resolution (<code>resolve_redirects=True</code>).</li>
+            <li><code>AnthropicEngine</code> <code>web_search_20250305</code> tool configuration (<code>user_location</code>, <code>max_uses</code>), citation parsing, and <code>server_tool_use</code> search query extraction.</li>
+            <li><code>WebGroundedEngine</code> query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and <code>Runner.run_cube(..., max_tokens=...)</code> metadata columns (<code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Search Queries</code>) + citation URL cleaning.</li>
         </ul>
     </div>
 

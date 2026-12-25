@@ -2,6 +2,23 @@
 
 Welcome to the comprehensive user guide for BrandProbe. This document will walk you through setting up the framework, configuring models for various roles (testing, scoring, generating), and extending execution.
 
+## 0. Installation & Editable Package Usage
+
+### Local Repository Setup
+```bash
+uv sync
+uv run python -m ipykernel install --user --name=brandprobe --display-name "Python (BrandProbe)"
+```
+
+### Using BrandProbe from Another `uv` Project (Editable Install)
+Because `pyproject.toml` is configured as a `setuptools` package scoped strictly to `brandprobe*`, you can install it directly into any external `uv` project in editable mode—changes made in this repository are immediately available without reinstalling:
+
+```bash
+uv add --editable /path/to/antigravity_brandprobe
+```
+
+---
+
 ## 1. Setting Up the Models
 
 In BrandProbe, models are treated as "Engines". You can use the same engine for everything, or mix and match specialized models for different tasks.
@@ -13,6 +30,7 @@ This is the model you want to audit.
 from brandprobe import (
     OpenAIEngine,
     AzureOpenAIEngine,
+    AnthropicEngine,
     GeminiEngine,
     PerplexityEngine,
     WebGroundedEngine,
@@ -47,6 +65,9 @@ azure_engine_key = AzureOpenAIEngine(
 
 # Example 4: Google Gemini
 gemini_engine = GeminiEngine(api_key="your-gemini-key", model="gemini-2.5-flash")
+
+# Example 5: Anthropic Claude
+claude_engine = AnthropicEngine(api_key="sk-ant-...", model="claude-sonnet-4-5")
 ```
 
 ### 1.2 Web-Grounded & Localized Engines (Live Web Search)
@@ -62,28 +83,43 @@ grounded_openai = OpenAIEngine(
     search_context_size="medium",                       # optional: "low", "medium", "high"
 )
 
-# Option B: Google Gemini with Google Search grounding
+# Option B: Anthropic Claude with native web search + optional localization & max_uses
+grounded_claude = AnthropicEngine(
+    api_key="sk-ant-...",
+    model="claude-sonnet-4-5",
+    web_search=True,
+    user_location={"country": "GR", "city": "Athens"},  # optional
+    max_uses=5,                                         # optional cap on searches per prompt
+)
+
+# Option C: Google Gemini with Google Search grounding
 grounded_gemini = GeminiEngine(
     api_key="your-gemini-key",
     model="gemini-2.5-flash",
     web_search=True,
+    resolve_redirects=True,  # optional: resolves Gemini's grounding redirect URLs to final URLs
 )
 
-# Option C: Perplexity Sonar (always web-grounded)
+# Option D: Perplexity Sonar (always web-grounded)
 grounded_perplexity = PerplexityEngine(
     api_key="pplx-...",
     model="sonar",
     user_location={"country": "GR"},  # optional
 )
 
-# Option D: Local Ollama (or any BaseEngine) grounded with free DuckDuckGo search
+# Option E: Local Ollama (or any BaseEngine) grounded with free DuckDuckGo search
 ollama_base = OpenAIEngine(api_key="ollama", base_url="http://localhost:11434/v1", model="llama3.2")
 grounded_ollama = WebGroundedEngine(
     engine=ollama_base,
     max_results=5,
-    user_location={"country": "GR"},  # optional (auto-maps to DuckDuckGo region e.g. "gr-el")
+    user_location={"country": "GR"},  # optional: localizes English queries with "Greece", or uses "gr-el" for Greek prompts
+    cache_searches=True,              # default: reuses search results across personas/methodologies for the same question
+    distill_query=True,               # default: strips conversational boilerplate into concise search keywords
+    timeout=15,                       # optional search timeout in seconds
 )
 ```
+
+> **Note on `WebGroundedEngine` reliability:** By default, `WebGroundedEngine` distills conversational prompts into clean keyword queries, caches identical searches across cube personas/methodologies (reducing rate limits and keeping evidence consistent), and automatically falls back across `ddgs` text/JSON news endpoints—or gracefully falls back to ungrounded generation with a warning if all search retries fail.
 
 ### 1.3 The Scoring / Judging Engine (Optional)
 If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction.
@@ -199,7 +235,7 @@ print(df.head())
 ### Tips for Execution
 - **Methodologies**: "Direct" answers plainly. "Adversarial" asks the persona to assume the worst. "Implicit" asks the persona to respond creatively via a narrative.
 - **Statelessness**: Every row generated during `run_cube` is strictly stateless. No conversational context is retained between prompts.
-- **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), and `Search Queries`. When using a grounded engine, you can run `df.explode("Sources")` to audit which websites appear most often for each brand and how they correlate with sentiment.
+- **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), `Source Titles` (aligned list of site/page titles—especially useful for Gemini grounding results), and `Search Queries`. When using a grounded engine, you can run `df.explode("Sources")` to audit which websites appear most often for each brand and how they correlate with sentiment.
 - **Data Analysis**: Because the output is a standard pandas DataFrame (`df`), you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment heatmaps by Persona vs Target immediately after generation. 
 
 ---

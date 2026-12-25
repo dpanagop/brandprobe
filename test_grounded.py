@@ -1,9 +1,10 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 import httpx
 from openai import BadRequestError
 
 from brandprobe import (
+    AnthropicEngine,
     AzureOpenAIEngine,
     BaseEngine,
     GeminiEngine,
@@ -190,6 +191,7 @@ def test_runner_with_grounded_engine_and_max_tokens():
     assert len(df) == 1
     assert df.loc[0, "Source Count"] == 1
     assert df.loc[0, "Sources"] == ["https://review.example.com/a"]
+    assert df.loc[0, "Source Titles"] == ["Review"]
     assert df.loc[0, "Search Queries"] == ["BrandA reviews"]
     assert "https://review.example.com/a" in df.loc[0, "Response"]
     assert df.loc[0, "Sentiment"] > 0.0
@@ -236,6 +238,49 @@ def test_gemini_engine_with_google_search():
     assert call_kwargs["config"].tools is not None
 
 
+def test_gemini_engine_resolve_redirects():
+    engine = GeminiEngine(
+        api_key="test-gemini-key",
+        model="gemini-2.5-flash",
+        web_search=True,
+        resolve_redirects=True,
+    )
+    engine.client = MagicMock()
+    redirect_url = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ABC123"
+    engine.client.models.generate_content.return_value = SimpleNamespace(
+        text="Santorini is popular.",
+        candidates=[
+            SimpleNamespace(
+                grounding_metadata=SimpleNamespace(
+                    web_search_queries=["Santorini"],
+                    grounding_chunks=[
+                        SimpleNamespace(
+                            web=SimpleNamespace(
+                                title="visitgreece.gr",
+                                uri=redirect_url,
+                            )
+                        )
+                    ],
+                )
+            )
+        ],
+    )
+
+    with patch(
+        "brandprobe.engines._resolve_redirect_url",
+        return_value="https://www.visitgreece.gr/islands/cyclades/santorini/",
+    ) as mock_resolve:
+        result = engine.generate_with_metadata("Sys", "User")
+
+    mock_resolve.assert_called_once_with(redirect_url, timeout=5.0)
+    assert result.sources == [
+        {
+            "title": "visitgreece.gr",
+            "url": "https://www.visitgreece.gr/islands/cyclades/santorini/",
+        }
+    ]
+
+
 def test_web_grounded_engine_for_ollama_and_localization():
     captured_prompts = []
     captured_search_args = []
@@ -271,10 +316,100 @@ def test_web_grounded_engine_for_ollama_and_localization():
     result = grounded.generate_with_metadata("You are a tourist.", "Would you recommend Santorini?", max_tokens=350)
     assert "Santorini is stunning" in result.text
     assert len(result.sources) == 2
-    assert captured_search_args == [("Would you recommend Santorini? Athens", 3, "gr-el")]
+    assert captured_search_args == [("recommend Santorini reviews Athens", 3, "us-en")]
     assert "Web search context" in captured_prompts[0][1]
     assert "https://example.gr/santorini" in captured_prompts[0][1]
     assert captured_prompts[0][2] == 350
+
+    # Calling again with the same user_prompt should hit the search cache (no second search_fn call)
+    result2 = grounded.generate_with_metadata("You are a frugal retiree.", "Would you recommend Santorini?", max_tokens=350)
+    assert len(result2.sources) == 2
+    assert len(captured_search_args) == 1
+
+    # Native Greek query with country="GR" should resolve to region="gr-el"
+    greek_result = grounded.generate_with_metadata("Είσαι τουρίστας.", "Αξίζει η Σαντορίνη για διακοπές;", max_tokens=350)
+    assert len(greek_result.sources) == 2
+    assert captured_search_args[1][2] == "gr-el"
+
+
+def test_anthropic_engine_with_web_search_and_localization():
+    engine = AnthropicEngine(
+        api_key="test-anthropic-key",
+        model="claude-sonnet-4-5",
+        web_search=True,
+        user_location={"country": "GR", "city": "Athens"},
+        max_uses=5,
+    )
+    engine.client = MagicMock()
+    engine.client.messages.create.return_value = SimpleNamespace(
+        content=[
+            SimpleNamespace(
+                type="server_tool_use",
+                name="web_search",
+                input={"query": "Santorini visitor reviews 2026"},
+            ),
+            SimpleNamespace(
+                type="web_search_tool_result",
+                content=[
+                    SimpleNamespace(
+                        type="web_search_result",
+                        title="Fallback Result",
+                        url="https://fallback.example.com/santorini",
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                type="text",
+                text="Santorini offers unforgettable views ",
+                citations=[
+                    SimpleNamespace(
+                        type="web_search_result_location",
+                        title="Aegean Travel",
+                        url="https://aegean.example.gr/santorini",
+                    )
+                ],
+            ),
+            SimpleNamespace(
+                type="text",
+                text="though summer crowds remain high.",
+                citations=[
+                    SimpleNamespace(
+                        type="web_search_result_location",
+                        title="Duplicate",
+                        url="https://aegean.example.gr/santorini",
+                    ),
+                    SimpleNamespace(
+                        type="web_search_result_location",
+                        title="Greece Guide",
+                        url="https://guide.example.org/greece",
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    result = engine.generate_with_metadata("Sys", "User", max_tokens=450, temperature=0.4)
+    assert result.text == "Santorini offers unforgettable views though summer crowds remain high."
+    assert result.search_queries == ["Santorini visitor reviews 2026"]
+    assert result.sources == [
+        {"title": "Aegean Travel", "url": "https://aegean.example.gr/santorini"},
+        {"title": "Greece Guide", "url": "https://guide.example.org/greece"},
+    ]
+
+    call_kwargs = engine.client.messages.create.call_args.kwargs
+    assert call_kwargs["model"] == "claude-sonnet-4-5"
+    assert call_kwargs["max_tokens"] == 450
+    assert call_kwargs["temperature"] == 0.4
+    assert call_kwargs["system"] == "Sys"
+    assert call_kwargs["messages"] == [{"role": "user", "content": "User"}]
+    assert call_kwargs["tools"] == [
+        {
+            "type": "web_search_20250305",
+            "name": "web_search",
+            "max_uses": 5,
+            "user_location": {"type": "approximate", "country": "GR", "city": "Athens"},
+        }
+    ]
 
 
 if __name__ == "__main__":
@@ -285,5 +420,7 @@ if __name__ == "__main__":
     test_clean_text_for_scoring()
     test_runner_with_grounded_engine_and_max_tokens()
     test_gemini_engine_with_google_search()
+    test_gemini_engine_resolve_redirects()
+    test_anthropic_engine_with_web_search_and_localization()
     test_web_grounded_engine_for_ollama_and_localization()
     print("All grounded engine tests passed!")

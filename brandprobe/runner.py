@@ -47,7 +47,9 @@ class Runner:
                             temperature=temperature,
                         )
                         response = gen_result.text
-                        source_urls = [s["url"] for s in gen_result.sources if s.get("url")]
+                        valid_sources = [s for s in gen_result.sources if s.get("url")]
+                        source_urls = [s["url"] for s in valid_sources]
+                        source_titles = [s.get("title", "") for s in valid_sources]
                         
                         # Scorer processing
                         sentiment = SentimentWrapper.analyze(
@@ -69,6 +71,7 @@ class Runner:
                             "Is Consistent": is_consistent,
                             "Source Count": len(source_urls),
                             "Sources": source_urls,
+                            "Source Titles": source_titles,
                             "Search Queries": gen_result.search_queries,
                         })
                         
