@@ -385,6 +385,82 @@ def extract_source_domain(url: str, title: str = "") -> str:
     return ""
 
 
+def _extract_html_redirect(body: str) -> Optional[str]:
+    """Extracts a fallback redirect URL from a 302 HTML anchor or meta-refresh body."""
+    import html
+    import re
+
+    if not body:
+        return None
+    anchor = re.search(r'<a\s+[^>]*href=["\']([^"\']+)["\']', body, flags=re.IGNORECASE)
+    if anchor:
+        return html.unescape(anchor.group(1).strip())
+    meta = re.search(
+        r'http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*url=([^"\';>\s]+)',
+        body,
+        flags=re.IGNORECASE,
+    )
+    if meta:
+        return html.unescape(meta.group(1).strip())
+    return None
+
+
+def _resolve_grounding_url_urllib(url: str, timeout: float = 5.0) -> tuple[str, Optional[str]]:
+    """
+    Standard-library fallback using ``urllib.request`` without following redirects
+    to destination publisher servers. Used automatically when ``httpx`` is not
+    installed in an external environment or on transient ``httpx`` connection drops.
+    """
+    import urllib.error
+    import urllib.request
+    from urllib.parse import urljoin
+
+    class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def http_error_301(self, req, fp, code, msg, headers):  # type: ignore[override]
+            return fp
+
+        http_error_302 = http_error_301
+        http_error_303 = http_error_301
+        http_error_307 = http_error_301
+        http_error_308 = http_error_301
+
+    opener = urllib.request.build_opener(_NoRedirectHandler)
+    current = url
+    last_error: Optional[str] = None
+
+    for _ in range(3):
+        if "grounding-api-redirect" not in current:
+            break
+        req = urllib.request.Request(
+            current,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; BrandProbe/1.0)"},
+            method="GET",
+        )
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", None) or resp.getcode()
+                location = resp.headers.get("Location") or resp.headers.get("location")
+                if not location:
+                    body_bytes = resp.read(2048)
+                    location = _extract_html_redirect(body_bytes.decode("utf-8", errors="ignore"))
+                if not location:
+                    last_error = f"HTTP {status} without Location header"
+                    break
+                current = urljoin(current, location)
+        except urllib.error.HTTPError as exc:
+            location = exc.headers.get("Location") or exc.headers.get("location") if exc.headers else None
+            if location:
+                current = urljoin(current, location)
+                continue
+            last_error = f"HTTP {exc.code}"
+            break
+        except Exception as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+            break
+
+    return current, last_error
+
+
 def resolve_grounding_url(
     url: str,
     timeout: float = 5.0,
@@ -395,7 +471,9 @@ def resolve_grounding_url(
     (``vertexaisearch.cloud.google.com/grounding-api-redirect/...``) by sending a
     non-following ``GET`` request (``follow_redirects=False``) and reading the
     ``Location`` header, without connecting to or downloading the destination page.
-    Returns the original URL if resolution fails or times out.
+    Uses ``httpx`` when available and automatically falls back to Python's standard
+    library ``urllib.request``. Emits a ``RuntimeWarning`` and returns the original
+    URL if resolution fails.
     """
     if not url or "grounding-api-redirect" not in url:
         return url
@@ -404,33 +482,60 @@ def resolve_grounding_url(
     if cached is not None:
         return cached
 
+    from urllib.parse import urljoin
+
+    resolved = url
+    last_error: Optional[str] = None
+    need_urllib_fallback = False
+
     try:
         import httpx
-        from urllib.parse import urljoin
 
-        def _resolve_hops(http_client: Any) -> str:
+        def _resolve_hops(http_client: Any) -> tuple[str, Optional[str]]:
             current = url
+            err: Optional[str] = None
             for _ in range(3):
                 if "grounding-api-redirect" not in current:
                     break
                 resp = http_client.get(current)
                 location = resp.headers.get("location")
                 if not location:
+                    location = _extract_html_redirect(getattr(resp, "text", "") or "")
+                if not location:
+                    err = f"HTTP {resp.status_code} without Location header"
                     break
                 current = urljoin(current, location)
-            return current
+            return current, err
 
         if client is not None:
-            resolved = _resolve_hops(client)
+            resolved, last_error = _resolve_hops(client)
         else:
             with httpx.Client(follow_redirects=False, timeout=timeout) as http_client:
-                resolved = _resolve_hops(http_client)
+                resolved, last_error = _resolve_hops(http_client)
+    except ImportError:
+        need_urllib_fallback = True
+    except Exception as exc:
+        last_error = f"{type(exc).__name__}: {exc}"
+        # Only try urllib fallback on real network runs (not when a mock client was injected)
+        if client is None:
+            need_urllib_fallback = True
 
-        if resolved and "grounding-api-redirect" not in resolved:
-            _REDIRECT_CACHE[url] = resolved
-        return resolved or url
-    except Exception:
-        return url
+    if need_urllib_fallback and "grounding-api-redirect" in resolved:
+        resolved, urllib_err = _resolve_grounding_url_urllib(url, timeout=timeout)
+        if urllib_err:
+            last_error = urllib_err
+
+    if resolved and "grounding-api-redirect" not in resolved:
+        _REDIRECT_CACHE[url] = resolved
+        return resolved
+
+    if last_error:
+        warnings.warn(
+            f"Could not resolve Gemini grounding redirect URL ({last_error}): {url}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return url
 
 
 def _resolve_redirect_url(

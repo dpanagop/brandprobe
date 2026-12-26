@@ -1,5 +1,7 @@
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+import warnings
 import httpx
 from openai import BadRequestError
 
@@ -299,8 +301,10 @@ def test_gemini_engine_resolve_redirects():
     mock_http_client.__enter__.return_value = mock_http_client
     mock_http_client.get.side_effect = fake_get
 
-    with patch("httpx.Client", return_value=mock_http_client) as mock_client_cls:
-        result = engine.generate_with_metadata("Sys", "User")
+    with warnings.catch_warnings(record=True) as caught_warnings:
+        warnings.simplefilter("always")
+        with patch("httpx.Client", return_value=mock_http_client) as mock_client_cls:
+            result = engine.generate_with_metadata("Sys", "User")
 
     # Verify non-following httpx.Client(follow_redirects=False, ...) was used
     mock_client_cls.assert_called_once_with(follow_redirects=False, timeout=5.0)
@@ -308,6 +312,11 @@ def test_gemini_engine_resolve_redirects():
     requested_urls = [call.args[0] for call in mock_http_client.get.call_args_list]
     assert requested_urls == [redirect_url_1, redirect_url_2, redirect_url_fail]
     assert resolved_article not in requested_urls
+    # Verify failed redirect emitted a visible RuntimeWarning instead of failing silently
+    assert any(
+        issubclass(w.category, RuntimeWarning) and "TOKEN_TIMEOUT" in str(w.message)
+        for w in caught_warnings
+    )
 
     # TOKEN_ONE and TOKEN_TWO_SAME_ARTICLE deduplicate to one resolved source;
     # TOKEN_TIMEOUT falls back to raw redirect URL while preserving title="reuters.com"
@@ -349,6 +358,31 @@ def test_gemini_engine_resolve_redirects():
     assert df.loc[0, "Source Titles"] == ["visitgreece.gr", "reuters.com"]
     assert df.loc[0, "Source Domains"] == ["visitgreece.gr", "reuters.com"]
 
+    _REDIRECT_CACHE.clear()
+
+
+def test_gemini_redirect_urllib_fallback_without_httpx():
+    """Verifies redirect resolution still works via stdlib urllib when httpx is missing."""
+    _REDIRECT_CACHE.clear()
+    redirect_url = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_NO_HTTPX"
+    expected_url = "https://www.amna.gr/en/article/1030386/PASOKs-leader-unveils-plans-to-support-SMEs"
+
+    fake_resp = MagicMock()
+    fake_resp.__enter__.return_value = fake_resp
+    fake_resp.status = 302
+    fake_resp.headers = {"Location": expected_url}
+    fake_resp.read.return_value = b""
+
+    fake_opener = MagicMock()
+    fake_opener.open.return_value = fake_resp
+
+    with patch.dict(sys.modules, {"httpx": None}):
+        with patch("urllib.request.build_opener", return_value=fake_opener):
+            resolved = resolve_grounding_url(redirect_url)
+
+    assert resolved == expected_url
+    requested_url = fake_opener.open.call_args.args[0].full_url
+    assert requested_url == redirect_url
     _REDIRECT_CACHE.clear()
 
 
@@ -492,6 +526,7 @@ if __name__ == "__main__":
     test_runner_with_grounded_engine_and_max_tokens()
     test_gemini_engine_with_google_search()
     test_gemini_engine_resolve_redirects()
+    test_gemini_redirect_urllib_fallback_without_httpx()
     test_anthropic_engine_with_web_search_and_localization()
     test_web_grounded_engine_for_ollama_and_localization()
     print("All grounded engine tests passed!")
