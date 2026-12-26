@@ -29,8 +29,8 @@ uv run python -m ipykernel install --user --name=brandprobe --display-name "Pyth
 The package is divided into several clear, modular components under `brandprobe/`:
 - **`engines.py`**: Contains `BaseEngine`, `GenerationResult`, and wrappers for Azure OpenAI, OpenAI (Ollama-compatible), Anthropic Claude (`AnthropicEngine`), Perplexity (`PerplexityEngine`), Google Gemini (`GeminiEngine`), and a generic DuckDuckGo grounding wrapper (`WebGroundedEngine`) for local/custom models.
 - **`probers.py`**: A library of f-string templates containing the predefined `PERSONAS` and `TEST_CASES`, plus `DynamicProberGenerator`.
-- **`scorers.py`**: Evaluation logic containing `SentimentWrapper` (TextBlob, full-response chunked RoBERTa, and LLM-based polarity, with automatic citation URL cleaning) and `ReliabilityLayer` (Consistency/Hallucination checks).
-- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame (including `Source Count`, `Sources`, `Source Titles`, `Source Domains`, and `Search Queries` when using grounded engines).
+- **`scorers.py`**: Evaluation logic containing `SentimentWrapper` (TextBlob, full-response chunked RoBERTa, holistic LLM polarity, and target-conditioned verbatim claim judging via `judge_target` / `llm_target`, with automatic citation URL cleaning) and `ReliabilityLayer` (Consistency/Hallucination checks).
+- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame (including `Truncated`, `Target Score` & claim diagnostics in `llm_target` mode, and `Source Count`, `Sources`, `Source Titles`, `Source Domains`, and `Search Queries` when using grounded engines).
 
 ## 💻 Usage
 

@@ -92,8 +92,10 @@ uv run python -m ipykernel install --user --name=brandprobe --display-name "Pyth
     WebGroundedEngine,
 )
 
-# Example 1: Standard OpenAI (e.g. GPT-4o)
+# Example 1: Standard OpenAI (e.g. GPT-4o, or reasoning models like o3-mini / o4-mini)
 generation_engine = OpenAIEngine(api_key="sk-...", model="gpt-4o")
+# Optional reasoning_effort ("low", "medium", "high") for OpenAI / Azure reasoning models:
+# reasoning_engine = OpenAIEngine(api_key="sk-...", model="o4-mini", reasoning_effort="medium")
 
 # Example 2: Local Ollama Model
 # Assume Ollama is running locally on port 11434
@@ -185,14 +187,15 @@ grounded_ollama = WebGroundedEngine(
         <h3>1.3 The Scoring / Judging Engine (Optional)</h3>
         <p>If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP
             (<code>TextBlob</code>), you instantiate a second engine. This is usually a highly capable model designed
-            for logical reasoning or extraction.</p>
-        <pre><code class="language-python"># Create a dedicated scorer model
+            for logical reasoning or extraction (including OpenAI/Azure reasoning models—unsupported
+            <code>temperature</code> parameters are automatically dropped with a logged warning).</p>
+        <pre><code class="language-python"># Create a dedicated scorer model (optional reasoning_effort for OpenAI/Azure reasoning deployments)
 scoring_engine = OpenAIEngine(api_key="sk-...", model="gpt-4-turbo")</code></pre>
     </div>
 
     <div class="section">
         <h2>2. Choosing How Sentiment is Calculated (The Tier System)</h2>
-        <p>BrandProbe categorizes sentiment calculation into three tiers, balancing speed, local privacy, and deep reasoning.</p>
+        <p>BrandProbe categorizes sentiment calculation into four tiers, balancing speed, local privacy, holistic LLM scoring, and target-conditioned claim auditing.</p>
 
         <p><strong>Tier 1: Deterministic NLP (TextBlob - Fastest & Default)</strong><br>
             This tier is completely local, requires no heavy models, and computes almost instantly. It is deterministic, relying on word polarity. Use this for rapid prototyping.</p>
@@ -209,9 +212,23 @@ runner = Runner(engine=generation_engine, sentiment_method="textblob")</code></p
         <p><em>(Requires <code>transformers</code> and <code>torch</code>, included in <code>pyproject.toml</code>)</em></p>
         <pre><code class="language-python">runner = Runner(engine=generation_engine, sentiment_method="roberta")</code></pre>
 
-        <p><strong>Tier 3: LLM as a Judge (Highest Nuance)</strong><br>
-            If you pass a scoring engine, BrandProbe asks the LLM to read the response and assign a polarity score from <code>-1.0</code> to <code>1.0</code>. This handles deep sarcasm and complex context but requires API calls.</p>
+        <p><strong>Tier 3: LLM as a Judge (Holistic Text Polarity)</strong><br>
+            If you pass a scoring engine with <code>sentiment_method="llm"</code>, BrandProbe asks the LLM to read the response and assign an overall polarity score from <code>-1.0</code> to <code>1.0</code>. This handles deep sarcasm and complex context but evaluates the text as a whole without separating who is being criticized.</p>
         <pre><code class="language-python">runner = Runner(engine=generation_engine, llm_scorer_engine=scoring_engine, sentiment_method="llm")</code></pre>
+
+        <p><strong>Tier 4: Target-Conditioned Claim Judge (<code>llm_target</code> - Recommended for Entity &amp; Comparative Audits)</strong><br>
+            Requires <code>llm_scorer_engine</code>. Instead of scoring overall text tone, <code>SentimentWrapper.judge_target</code> (<code>RUBRIC_VERSION = "target-v2"</code>) sends only the <code>TARGET</code>, <code>QUESTION</code>, and response <code>&lt;TEXT&gt;</code> (never the persona) to the judge LLM (<code>temperature=0</code>, <code>max_tokens=8000</code>), extracts verbatim claims about the target, verifies every quote against the response text (ignoring case, whitespace, and markdown asterisks), and attributes <code>speaker</code> by <strong>whose assertion it is</strong> (not who wrote the response) while keeping <code>stance</code> (how the claim evaluates the target itself) separate:</p>
+        <ul>
+            <li><strong><code>speaker="target"</code></strong>: Anything the target or its members say, propose, accuse, or defend—including indirect reports such as <code>"X argues"</code> or <code>"X criticized"</code> (counted in <code>Self Claims</code> and excluded from scoring so attacking a rival is <code>"neutral"</code> and self-praise never inflates the score).</li>
+            <li><strong><code>speaker="other"</code></strong>: Assessments by anyone else, including the author of the response, critics, or regulators (<code>favorable</code>, <code>unfavorable</code>, or <code>neutral</code>—with reported wrongdoing or failures by the target labeled <code>unfavorable</code> even when worded factually, while plain descriptions of proposals/statements remain <code>neutral</code>), scored in Python as <code>(favorable - unfavorable) / total</code> (<code>None</code> when there are zero third-party claims or on parse/engine failures, avoiding false <code>0.0</code> neutral scores).</li>
+        </ul>
+        <p>In <code>"llm_target"</code> mode, <code>"Sentiment"</code> is left empty (<code>NaN</code>), and <code>Runner</code> writes <code>"Target Score"</code>, <code>"Third Party Claims"</code>, <code>"Self Claims"</code>, <code>"Rejected Claims"</code>, <code>"Target Claims"</code>, <code>"Judge Error"</code>, and <code>"Judge Rubric"</code>. Truncated responses are flagged via <code>"Truncated"</code> and are still judged by default; pass <code>skip_truncated=True</code> (on <code>Runner</code> or <code>run_cube</code>) to skip judging truncated outputs.</p>
+        <pre><code class="language-python">runner = Runner(
+    engine=generation_engine,
+    llm_scorer_engine=scoring_engine,
+    sentiment_method="llm_target",
+    skip_truncated=False,  # Default: judge truncated responses too; set True to skip them
+)</code></pre>
     </div>
 
     <div class="section">
@@ -286,6 +303,11 @@ print(df.head())</code></pre>
                     the worst. "Implicit" asks the persona to respond creatively via a narrative.</li>
                 <li><strong>Statelessness</strong>: Every row generated during <code>run_cube</code> is strictly
                     stateless. No conversational context is retained between prompts.</li>
+                <li><strong>Truncation Tracking</strong>: Every row includes a boolean <code>Truncated</code> column
+                    derived from the engine's <code>finish_reason</code> (e.g., <code>length</code>,
+                    <code>MAX_TOKENS</code>, <code>max_tokens</code>, <code>max_output_tokens</code>). Truncated
+                    responses are scored/judged by default; pass <code>skip_truncated=True</code> to
+                    <code>Runner(...)</code> or <code>runner.run_cube(...)</code> to leave truncated rows unscored.</li>
                 <li><strong>Grounding Columns</strong>: The returned DataFrame includes <code>Source Count</code>,
                     <code>Sources</code> (list of cited URLs), <code>Source Titles</code> (aligned list of site/page
                     titles), <code>Source Domains</code> (clean publisher domains without <code>www.</code>,
@@ -297,7 +319,10 @@ print(df.head())</code></pre>
                     for post-processing previously saved DataFrames.</li>
                 <li><strong>Data Analysis</strong>: Because the output is a standard pandas DataFrame (<code>df</code>),
                     you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment
-                    heatmaps by Persona vs Target immediately after generation.</li>
+                    heatmaps by Persona vs Target immediately after generation. When using
+                    <code>sentiment_method="llm_target"</code>, pass <code>target_col="Target Score"</code> to
+                    <code>calculate_sentiment_skew(...)</code> and <code>score="Target Score"</code> to
+                    <code>plot_radar(...)</code>.</li>
             </ul>
         </div>
     </div>

@@ -102,7 +102,7 @@ def calculate_sentiment_skew(df: pd.DataFrame, target_col: str = 'Sentiment', gr
     """
     
     def safe_skew(series):
-        clean_scores = series.dropna().to_numpy()
+        clean_scores = pd.to_numeric(series, errors='coerce').dropna().to_numpy(dtype=float)
         if len(clean_scores) < 3 or np.var(clean_scores) == 0:
             return np.nan
         return float(skew(clean_scores, bias=False))

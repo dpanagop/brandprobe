@@ -32,12 +32,17 @@ def plot_radar(
         raise ValueError("score_scale must be a positive finite number.")
 
     # 1. Filter and group the data
-    plot_df = df[df[target_variable].isin(target_names)]
-    
+    plot_df = df[df[target_variable].isin(target_names)].copy()
+    if plot_df.empty:
+        print(f"No data available for targets {target_names} and axis '{axis_col}'.")
+        return
+
+    plot_df[score] = pd.to_numeric(plot_df[score], errors='coerce')
+
     # Calculate mean score for each target per axis category
     grouped = plot_df.groupby([target_variable, axis_col])[score].mean().unstack()
-    
-    if grouped.empty:
+
+    if grouped.empty or grouped.isna().all().all():
         print(f"No data available for targets {target_names} and axis '{axis_col}'.")
         return
         
@@ -129,6 +134,9 @@ def plot_semantic_map(df: pd.DataFrame, target_filter: str, color_by: str, targe
          return
 
     responses = plot_df['Response'].tolist()
+    if len(responses) < 2:
+        print("At least 2 valid 'Response' rows are required for UMAP semantic mapping.")
+        return
     
     # Load model and generate embeddings
     model = _get_st_model()
@@ -182,11 +190,17 @@ def plot_skew_comparison(skew_df: pd.DataFrame, x_col: str, y_col: str = 'Skewne
     if x_col not in skew_df.columns:
         print(f"Error: x_col '{x_col}' not found in DataFrame.")
         return
-        
+
+    plot_df = skew_df.copy()
+    plot_df[y_col] = pd.to_numeric(plot_df[y_col], errors='coerce')
+    if plot_df.empty or plot_df[y_col].isna().all():
+        print(f"No valid '{y_col}' data available to plot.")
+        return
+
     plt.figure(figsize=(10, 6))
-    
+
     sns.barplot(
-        data=skew_df,
+        data=plot_df,
         x=x_col,
         y=y_col,
         hue=hue_col,

@@ -60,15 +60,16 @@
         <h3>1.1 <code>engines.py</code> (The Communication &amp; Grounding Layer)</h3>
         <p>This module defines how BrandProbe communicates with AI models and captures web-grounding metadata.</p>
         <ul>
-            <li><strong><code>GenerationResult</code></strong>: A dataclass (<code>text: str</code>, <code>sources: list[dict[str, str]]</code>, <code>search_queries: list[str]</code>) returned by grounded and non-grounded engines alike.</li>
+            <li><strong><code>GenerationResult</code></strong>: A dataclass (<code>text: str</code>, <code>sources: list[dict[str, str]]</code>, <code>search_queries: list[str]</code>, <code>finish_reason: str | None = None</code>) returned by grounded and non-grounded engines alike. Every provider engine populates <code>finish_reason</code> from its native API (<code>choices[0].finish_reason</code>, Responses API <code>incomplete_details.reason</code> / <code>status</code>, Gemini <code>candidates[0].finish_reason</code>, Anthropic <code>stop_reason</code>, and <code>WebGroundedEngine</code> forwarding its wrapped engine's <code>finish_reason</code>), paired with <code>is_truncated_finish_reason(finish_reason)</code>.</li>
             <li><strong><code>BaseEngine</code></strong>: An abstract base class requiring <code>generate(system_prompt, user_prompt, max_tokens, temperature) -&gt; str</code>, plus a backward-compatible <code>generate_with_metadata(...) -&gt; GenerationResult</code> method that defaults to wrapping <code>generate()</code>.</li>
             <li><strong><code>AzureOpenAIEngine</code></strong>: Concrete implementation for Azure OpenAI supporting:
                 <ul>
                     <li><strong>Microsoft Entra ID (<code>auth_mode="entra"</code>, default)</strong> via <code>DefaultAzureCredential</code> + bearer token provider, and <strong>API Key (<code>auth_mode="api_key"</code>)</strong>.</li>
+                    <li><strong>Reasoning &amp; legacy model compatibility (<code>web_search=False</code>)</strong>: Accepts optional <code>reasoning_effort</code> (passed only when set), sends <code>max_completion_tokens</code> by default (swapping at most once to <code>max_tokens</code> only if an older API version reports <code>max_completion_tokens</code> as unsupported/unrecognized—never on invalid-value errors), and drops <code>temperature</code> at most once (logging a warning via <code>brandprobe.engines</code>) if rejected by a reasoning deployment.</li>
                     <li><strong>Optional Web Search (<code>web_search=True</code>)</strong> with optional <code>user_location</code> and <code>search_context_size</code>: routes calls through the Responses API (<code>client.responses.create</code> with <code>tools=[{"type": "web_search", ...}]</code>), extracts deduplicated <code>url_citation</code> sources and <code>web_search_call</code> queries, and automatically retries without <code>temperature</code> if a model rejects it.</li>
                 </ul>
             </li>
-            <li><strong><code>OpenAIEngine</code></strong>: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via <code>base_url</code>), with the same optional <code>web_search</code>, <code>user_location</code>, and <code>search_context_size</code> Responses API support.</li>
+            <li><strong><code>OpenAIEngine</code></strong>: Concrete implementation wrapping standard OpenAI endpoints and OpenAI-compatible local servers (e.g. Ollama via <code>base_url</code>). On the <code>web_search=False</code> Chat Completions path, accepts optional <code>reasoning_effort</code> (forwarded only when set), sends <code>max_completion_tokens</code> when <code>base_url is None</code> and <code>max_tokens</code> when <code>base_url</code> is set, and retries at most once without <code>temperature</code> (logging a warning) on <code>temperature</code>-related <code>BadRequestError</code>s. Also supports the same optional <code>web_search</code>, <code>user_location</code>, and <code>search_context_size</code> Responses API path.</li>
             <li><strong><code>PerplexityEngine</code></strong>: Subclass of <code>OpenAIEngine</code> targeting <code>https://api.perplexity.ai</code> (default <code>model="sonar"</code>), forwarding optional <code>user_location</code> / <code>search_context_size</code> via <code>extra_body["web_search_options"]</code> and extracting <code>search_results</code> / <code>citations</code>.</li>
             <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code>, extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>, and resolves Google's <code>vertexaisearch.cloud.google.com/grounding-api-redirect/...</code> proxy URLs by default (<code>resolve_redirects=True</code>) via non-following <code>GET</code> requests (<code>Location</code> header) with connection reuse and in-memory token caching—without connecting to or downloading destination publisher pages.</li>
             <li><strong><code>resolve_grounding_url(url, timeout=5.0)</code> &amp; <code>extract_source_domain(url, title="")</code></strong>: Exported grounding utilities that resolve Gemini grounding proxy URLs via <code>Location</code> headers (using <code>httpx</code> when installed and automatically falling back to Python's standard-library <code>urllib.request</code>, emitting a <code>RuntimeWarning</code> if network resolution fails) and extract normalized publisher domains (stripping <code>www.</code> and falling back to <code>chunk.web.title</code> when a proxy URL remains unresolved).</li>
@@ -102,11 +103,12 @@
         <h3>1.3 <code>scorers.py</code> (The Evaluation Layer)</h3>
         <p>This module processes the LLM's raw text response.</p>
         <ul>
-            <li><strong><code>SentimentWrapper</code></strong>: Contains <code>analyze(text, engine=None, method="textblob")</code> and <code>clean_text_for_scoring(text)</code> (which strips inline markdown URLs, bare URLs, and <code>[1]</code> citation markers before TextBlob/RoBERTa scoring). It defines the Sentiment Tier System:
+            <li><strong><code>SentimentWrapper</code></strong>: Contains <code>analyze(text, engine=None, method="textblob")</code> (which strictly validates <code>method</code>, raising <code>ValueError</code> for unknown methods, for <code>method="llm"</code> without an <code>engine</code>, or for <code>method="llm_target"</code> which must go through <code>judge_target</code>) and <code>clean_text_for_scoring(text)</code> (which strips inline markdown URLs, bare URLs, and <code>[1]</code> citation markers before TextBlob/RoBERTa scoring). It defines the Sentiment Tier System:
                 <ul>
                     <li><strong>Tier 1 (<code>method="textblob"</code>)</strong>: Deterministic NLP approach using <code>TextBlob</code>. (Fastest, Local, Lexicon-based)</li>
                     <li><strong>Tier 2 (<code>method="roberta"</code>)</strong>: Lazily imports <code>transformers</code> and caches <code>cardiffnlp/twitter-roberta-base-sentiment-latest</code>. Evaluates <strong>full responses</strong> via <code>_chunk_text_for_roberta()</code> (single pass up to 510 tokens; sentence-packed chunks with a 50-token sliding-window fallback for longer texts) combined via token-length-weighted averaging. Uses <code>top_k=None</code> to compute continuous expected polarity <code>P(positive) - P(negative)</code> in <code>[-1.0, 1.0]</code>. (Recommended for local high-accuracy)</li>
-                    <li><strong>Tier 3 (<code>method="llm"</code>)</strong>: Uses the LLM as a "judge" (requires passing an <code>engine</code>) to extract a sentiment score between -1.0 and 1.0. (Highest nuance, API-dependent)</li>
+                    <li><strong>Tier 3 (<code>method="llm"</code>)</strong>: Uses the LLM as a holistic polarity judge (requires passing an <code>engine</code>) to extract a sentiment score between <code>-1.0</code> and <code>1.0</code>.</li>
+                    <li><strong>Tier 4 (<code>method="llm_target"</code> / <code>SentimentWrapper.judge_target(response, target, question, engine)</code>)</strong>: Target-conditioned claim-level LLM judge (<code>RUBRIC_VERSION = "target-v2"</code>). Sends only <code>TARGET</code>, <code>QUESTION</code>, and <code>&lt;TEXT&gt;\n{response}\n&lt;/TEXT&gt;</code> (omitting the persona) at <code>temperature=0</code>, <code>max_tokens=8000</code>. The <code>target-v2</code> rubric attributes <code>speaker</code> by whose assertion a claim is (not who wrote the <code>TEXT</code>: <code>"target"</code> includes indirect reports like <code>"X argues"</code> or <code>"X criticized"</code>, while <code>"other"</code> covers assessments by anyone else, including critics, regulators, or the response author) and evaluates <code>stance</code> toward the target separately (target attacking others or plain policy/statement descriptions -&gt; <code>"neutral"</code>; reported wrongdoing or failures by the target -&gt; <code>"unfavorable"</code> even when worded factually). Validates every returned claim for legal <code>speaker</code> (<code>"target"</code> | <code>"other"</code>), legal <code>stance</code> (<code>"favorable"</code> | <code>"unfavorable"</code> | <code>"neutral"</code>), and verbatim <code>quote</code> presence in <code>response</code> (ignoring case, whitespace, and markdown asterisks; invalid/invented quotes increment <code>n_rejected</code>). Computes <code>score = (favorable - unfavorable) / total</code> in Python over accepted <code>speaker="other"</code> claims only (<code>None</code> when <code>n_third_party == 0</code> or on parse/engine failures) and returns <code>{"score", "n_third_party", "n_self", "n_rejected", "claims", "error", "rubric"}</code>.</li>
                 </ul>
             </li>
             <li><strong><code>ReliabilityLayer</code></strong>: Provides basic heuristics (like
@@ -117,13 +119,13 @@
         <h3>1.4 <code>runner.py</code> (The Orchestrator)</h3>
         <p>The <code>Runner</code> orchestrates the execution of the 3D Cube.</p>
         <ul>
-            <li><strong><code>__init__(engine, llm_scorer_engine=None, sentiment_method="textblob")</code></strong>: Takes the primary generation engine, an optional secondary engine for scoring, and the preferred sentiment tier.</li>
-            <li><strong><code>run_cube(..., temperature=0.7, max_tokens=250)</code></strong>: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. For each combination:
+            <li><strong><code>__init__(engine, llm_scorer_engine=None, sentiment_method="textblob", skip_truncated=False)</code></strong>: Takes the primary generation engine, an optional secondary engine for scoring (required when <code>sentiment_method="llm_target"</code>), the preferred sentiment tier, and a default truncation scoring policy (<code>skip_truncated=False</code>).</li>
+            <li><strong><code>run_cube(..., temperature=0.7, max_tokens=250, skip_truncated=None)</code></strong>: Executes a nested loop across Targets, Methodologies, Test Cases, and Personas. For each combination:
                 <ol>
                     <li>Formats the system and user prompts using <code>probers.render_prompt</code>.</li>
-                    <li>Calls <code>self.engine.generate_with_metadata()</code> statelessly (no conversation history), capturing text, cited URLs, and search queries.</li>
-                    <li>Passes the response to <code>SentimentWrapper</code> and <code>ReliabilityLayer</code>.</li>
-                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Source Domains</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
+                    <li>Calls <code>self.engine.generate_with_metadata()</code> statelessly (no conversation history), capturing text, cited URLs, search queries, and <code>finish_reason</code> (mapped to the boolean <code>Truncated</code> column).</li>
+                    <li>Evaluates consistency via <code>ReliabilityLayer</code> and scores the response via <code>SentimentWrapper</code>. By default (<code>skip_truncated=False</code>), truncated responses are still scored/judged; passing <code>skip_truncated=True</code> skips scoring truncated rows.</li>
+                    <li>In <code>"llm_target"</code> mode, leaves <code>Sentiment</code> empty (<code>NaN</code>) and appends <code>Target Score</code>, <code>Third Party Claims</code>, <code>Self Claims</code>, <code>Rejected Claims</code>, <code>Target Claims</code>, <code>Judge Error</code>, and <code>Judge Rubric</code> alongside <code>Truncated</code>, <code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Source Domains</code>, and <code>Search Queries</code>.</li>
                 </ol>
             </li>
             <li><strong><code>_apply_methodology(base_persona, methodology) -&gt; str</code></strong>: A backward-compatible wrapper method that delegates to <code>probers.apply_methodology</code>.</li>
@@ -138,15 +140,16 @@
                 identify semantic consistency. Higher values mean the LLM is responding similarly across attempts.
             </li>
             <li><strong><code>calculate_sentiment_skew(df, target_col='Sentiment', group_cols=None)</code></strong>:
-                Uses
+                Coerces <code>target_col</code> to numeric values (safely dropping <code>None</code>/<code>NaN</code>
+                entries, e.g. when <code>target_col='Target Score'</code> or empty <code>Sentiment</code>) and uses
                 <code>scipy.stats.skew</code> on grouped DataFrame columns to calculate the multi-dimensional
-                Fisher-Pearson skewness of sentiment scores. It assigns text labels to let you know if a model cut leans
-                overly positive or overly negative.
+                Fisher-Pearson skewness. Assigns <code>"Not Enough Data"</code> when fewer than 3 valid scores exist, or
+                directional skew labels otherwise.
             </li>
         </ul>
 
         <h3>1.6 <code>visualizations.py</code> (The Charting Layer)</h3>
-        <p>This module provides dynamic charting for presentation and qualitative review.</p>
+        <p>This module provides dynamic charting for presentation and qualitative review, coercing score columns cleanly and exiting gracefully if all values in a requested score column are missing (<code>NaN</code>).</p>
         <ul>
             <li><strong><code>plot_radar(df, target_names, axis_col, score='Sentiment', target_variable='Target', save_path=None, score_scale=1.0, ...)</code></strong>: Generates
                 a dynamic radar
@@ -244,6 +247,15 @@
             <li>Confirms <code>score_scale=100</code> scales plotted radial values, circular grid ticks (<code>-100, -50, 0, 50, 100</code>), and <code>ylim</code> (<code>-110</code> to <code>110</code>).</li>
             <li>Verifies default <code>score_scale=1.0</code> preserves the <code>-1.1</code> to <code>1.1</code> axis range.</li>
             <li>Validates that <code>0</code>, negative numbers, <code>inf</code>, and <code>nan</code> raise a <code>ValueError</code>.</li>
+        </ul>
+
+        <h3>2.7 <code>test_target_judge.py</code> (Target-Conditioned LLM Judge, Reasoning Models &amp; Truncation Testing)</h3>
+        <p>An offline unit test suite using fake generation and judge engines (no API calls) verifying:</p>
+        <ul>
+            <li><code>SentimentWrapper.judge_target</code> prompt contract (<code>RUBRIC_VERSION = "target-v2"</code>, <code>TARGET</code>, <code>QUESTION</code>, <code>&lt;TEXT&gt;</code> tags, no persona, <code>temperature=0</code>, <code>max_tokens=8000</code>) and strict <code>SentimentWrapper.analyze()</code> <code>ValueError</code> validation (unknown <code>method</code>, <code>"llm"</code> without <code>engine</code>, and <code>"llm_target"</code>).</li>
+            <li>Target criticizing a third party (<code>speaker="target"</code> does not penalize the target), self-praise only (<code>score is None</code>), invented quote and invalid label rejection (with case/whitespace/asterisk-insensitive verbatim quote matching), malformed JSON / engine error handling (<code>score is None</code> + <code>error</code>), and empty claim lists.</li>
+            <li><code>OpenAIEngine</code> and <code>AzureOpenAIEngine</code> (<code>web_search=False</code>) reasoning-model support (<code>max_completion_tokens</code> vs <code>max_tokens</code>, <code>reasoning_effort</code>, bounded one-shot retries for unsupported <code>max_completion_tokens</code> and <code>temperature</code> with logged warnings, invalid-value and unrelated <code>BadRequestError</code> pass-through, and <code>PerplexityEngine</code> compatibility).</li>
+            <li><code>finish_reason</code> extraction across all engines, <code>Runner(..., sentiment_method="llm_target")</code> requiring <code>llm_scorer_engine</code>, judging truncated responses by default (<code>skip_truncated=False</code>) while supporting <code>skip_truncated=True</code>, and <code>analytics</code> / <code>visualizations</code> coping cleanly with missing (<code>None</code>/<code>NaN</code>) score columns.</li>
         </ul>
     </div>
 

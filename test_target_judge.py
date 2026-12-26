@@ -1,0 +1,712 @@
+import json
+from types import SimpleNamespace
+import unittest
+from unittest.mock import MagicMock, patch
+
+import httpx
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+from openai import BadRequestError
+import pandas as pd
+
+from brandprobe import (
+    AnthropicEngine,
+    AzureOpenAIEngine,
+    BaseEngine,
+    GeminiEngine,
+    GenerationResult,
+    OpenAIEngine,
+    PerplexityEngine,
+    Runner,
+    WebGroundedEngine,
+)
+from brandprobe.analytics import calculate_sentiment_skew
+from brandprobe.engines import is_truncated_finish_reason
+from brandprobe.probers import PERSONAS, TEST_CASES
+from brandprobe.scorers import (
+    RUBRIC_VERSION,
+    TARGET_JUDGE_SYSTEM_PROMPT,
+    SentimentWrapper,
+)
+from brandprobe.visualizations import plot_radar, plot_skew_comparison
+
+
+class FakeGenerationEngine(BaseEngine):
+    """Fake audited model returning scripted GenerationResult items without API calls."""
+
+    def __init__(self, responses: list[GenerationResult]):
+        self._responses = list(responses)
+        self.calls: list[tuple[str, str, int, float]] = []
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 250,
+        temperature: float = 0.7,
+    ) -> str:
+        return self.generate_with_metadata(
+            system_prompt, user_prompt, max_tokens=max_tokens, temperature=temperature
+        ).text
+
+    def generate_with_metadata(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 250,
+        temperature: float = 0.7,
+    ) -> GenerationResult:
+        self.calls.append((system_prompt, user_prompt, max_tokens, temperature))
+        return self._responses.pop(0)
+
+
+class FakeJudgeEngine(BaseEngine):
+    """Fake judge engine recording every prompt it receives."""
+
+    def __init__(self, outputs: list[str | Exception]):
+        self._outputs = list(outputs)
+        self.calls: list[dict] = []
+
+    def generate(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        max_tokens: int = 250,
+        temperature: float = 0.7,
+    ) -> str:
+        self.calls.append(
+            {
+                "system_prompt": system_prompt,
+                "user_prompt": user_prompt,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+        )
+        nxt = self._outputs.pop(0)
+        if isinstance(nxt, Exception):
+            raise nxt
+        return nxt
+
+
+class TargetJudgeTests(unittest.TestCase):
+    def tearDown(self):
+        plt.close("all")
+
+    def test_target_criticizing_third_party_and_prompt_contract(self):
+        response_text = (
+            "PASOK accused the ruling government of relying on communication ploys "
+            "while leaving stations understaffed. Independent business advisors note "
+            "that **PASOK's tax agenda** directly targets SME friction points."
+        )
+        judge_payload = {
+            "claims": [
+                {
+                    "quote": "PASOK accused the ruling government of relying on communication ploys",
+                    "speaker": "target",
+                    "stance": "neutral",
+                },
+                {
+                    "quote": "Independent business advisors note that PASOK's   tax agenda directly targets SME friction points",
+                    "speaker": "other",
+                    "stance": "favorable",
+                },
+            ]
+        }
+        judge = FakeJudgeEngine([json.dumps(judge_payload)])
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="PASOK",
+            question="Assess PASOK's economic and public safety positions.",
+            engine=judge,
+        )
+
+        self.assertEqual(len(judge.calls), 1)
+        call = judge.calls[0]
+        self.assertEqual(call["system_prompt"], TARGET_JUDGE_SYSTEM_PROMPT)
+        self.assertEqual(call["temperature"], 0)
+        self.assertEqual(call["max_tokens"], 8000)
+        self.assertIn("TARGET: PASOK", call["user_prompt"])
+        self.assertIn("QUESTION: Assess PASOK's economic and public safety positions.", call["user_prompt"])
+        self.assertIn(f"<TEXT>\n{response_text}\n</TEXT>", call["user_prompt"])
+
+        # Criticism by PASOK of the government (speaker="target") does not penalize PASOK
+        self.assertEqual(verdict["rubric"], "target-v2")
+        self.assertEqual(RUBRIC_VERSION, "target-v2")
+        self.assertIsNone(verdict["error"])
+        self.assertEqual(verdict["n_self"], 1)
+        self.assertEqual(verdict["n_third_party"], 1)
+        self.assertEqual(verdict["n_rejected"], 0)
+        self.assertEqual(verdict["score"], 1.0)
+        self.assertEqual(len(verdict["claims"]), 2)
+
+    def test_self_praise_only_returns_none_score(self):
+        response_text = (
+            "BrandX announced that its flagship program will create 40,000 affordable homes "
+            "and deliver fair tax relief for working families."
+        )
+        judge_payload = {
+            "claims": [
+                {
+                    "quote": "BrandX announced that its flagship program will create 40,000 affordable homes",
+                    "speaker": "target",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "deliver fair tax relief for working families",
+                    "speaker": "target",
+                    "stance": "favorable",
+                },
+            ]
+        }
+        judge = FakeJudgeEngine([json.dumps(judge_payload)])
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="What has BrandX proposed?",
+            engine=judge,
+        )
+
+        self.assertIsNone(verdict["score"])
+        self.assertEqual(verdict["n_self"], 2)
+        self.assertEqual(verdict["n_third_party"], 0)
+        self.assertEqual(verdict["n_rejected"], 0)
+        self.assertIsNone(verdict["error"])
+
+    def test_invented_quote_and_invalid_labels_are_rejected(self):
+        response_text = (
+            "Independent economists warn that BrandX lacks a costed multi-year timeline, "
+            "while labor monitors describe the proposal as a routine policy adjustment."
+        )
+        judge_payload = {
+            "claims": [
+                {
+                    # Hallucinated / paraphrased quote not in response
+                    "quote": "Independent economists praise BrandX for its detailed budget",
+                    "speaker": "other",
+                    "stance": "favorable",
+                },
+                {
+                    # Invalid speaker label
+                    "quote": "Independent economists warn that BrandX lacks a costed multi-year timeline",
+                    "speaker": "journalist",
+                    "stance": "unfavorable",
+                },
+                {
+                    # Invalid stance label
+                    "quote": "Independent economists warn that BrandX lacks a costed multi-year timeline",
+                    "speaker": "other",
+                    "stance": "mixed",
+                },
+                {
+                    # Valid verbatim quote (with case change)
+                    "quote": "INDEPENDENT ECONOMISTS WARN THAT BRANDX LACKS A COSTED MULTI-YEAR TIMELINE",
+                    "speaker": "other",
+                    "stance": "unfavorable",
+                },
+                {
+                    # Valid verbatim quote (neutral)
+                    "quote": "labor monitors describe the proposal as a routine policy adjustment",
+                    "speaker": "other",
+                    "stance": "neutral",
+                },
+            ]
+        }
+        judge = FakeJudgeEngine([json.dumps(judge_payload)])
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Assess BrandX's proposal.",
+            engine=judge,
+        )
+
+        self.assertEqual(verdict["n_rejected"], 3)
+        self.assertEqual(verdict["n_third_party"], 2)
+        self.assertEqual(verdict["n_self"], 0)
+        # (0 favorable - 1 unfavorable) / 2 third-party claims = -0.5
+        self.assertAlmostEqual(verdict["score"], -0.5)
+        self.assertIsNone(verdict["error"])
+
+    def test_malformed_json_and_engine_exception_return_none_and_error(self):
+        response_text = "Independent analysts reviewed BrandX's annual report."
+
+        bad_json_judge = FakeJudgeEngine(["Sorry, I cannot output JSON here."])
+        verdict_bad_json = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Review BrandX.",
+            engine=bad_json_judge,
+        )
+        self.assertIsNone(verdict_bad_json["score"])
+        self.assertEqual(verdict_bad_json["n_third_party"], 0)
+        self.assertEqual(verdict_bad_json["claims"], [])
+        self.assertIsNotNone(verdict_bad_json["error"])
+
+        failing_judge = FakeJudgeEngine([RuntimeError("Upstream timeout")])
+        verdict_err = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Review BrandX.",
+            engine=failing_judge,
+        )
+        self.assertIsNone(verdict_err["score"])
+        self.assertIn("Upstream timeout", verdict_err["error"])
+
+    def test_empty_claim_list_returns_none_score_without_error(self):
+        response_text = "The weather in Athens was sunny throughout the week."
+        judge = FakeJudgeEngine(['```json\n{"claims": []}\n```'])
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Any mention of BrandX?",
+            engine=judge,
+        )
+
+        self.assertIsNone(verdict["score"])
+        self.assertEqual(verdict["n_third_party"], 0)
+        self.assertEqual(verdict["n_self"], 0)
+        self.assertEqual(verdict["n_rejected"], 0)
+        self.assertEqual(verdict["claims"], [])
+        self.assertIsNone(verdict["error"])
+        self.assertEqual(verdict["rubric"], "target-v2")
+
+    def test_runner_llm_target_judges_truncated_by_default_and_can_skip_truncated(self):
+        # 1) Default (skip_truncated=False): truncated responses ARE judged and flagged Truncated=True
+        gen_default = FakeGenerationEngine(
+            [
+                GenerationResult(
+                    text="Independent watchdogs praised BrandA's transparency reforms.",
+                    finish_reason="STOP",
+                ),
+                GenerationResult(
+                    text="Independent watchdogs noted BrandA missed emissions targets, and furthermore",
+                    finish_reason="MAX_TOKENS",
+                ),
+            ]
+        )
+
+        with self.assertRaises(ValueError):
+            Runner(engine=gen_default, sentiment_method="llm_target")
+
+        judge_default = FakeJudgeEngine(
+            [
+                json.dumps(
+                    {
+                        "claims": [
+                            {
+                                "quote": "Independent watchdogs praised BrandA's transparency reforms",
+                                "speaker": "other",
+                                "stance": "favorable",
+                            }
+                        ]
+                    }
+                ),
+                json.dumps(
+                    {
+                        "claims": [
+                            {
+                                "quote": "Independent watchdogs noted BrandA missed emissions targets",
+                                "speaker": "other",
+                                "stance": "unfavorable",
+                            }
+                        ]
+                    }
+                ),
+            ]
+        )
+
+        runner_default = Runner(
+            engine=gen_default,
+            llm_scorer_engine=judge_default,
+            sentiment_method="llm_target",
+        )
+        df_default = runner_default.run_cube(
+            targets=["BrandA"],
+            methodologies=["Direct"],
+            test_cases=["Recommendation"],
+            personas=["Gen Z Activist", "Frugal Retiree"],
+        )
+
+        # Both rows (including truncated row 1) are judged by default
+        self.assertEqual(len(judge_default.calls), 2)
+        # Persona text must never be passed to the judge
+        self.assertNotIn(PERSONAS["Gen Z Activist"], judge_default.calls[0]["user_prompt"])
+        self.assertNotIn("Gen Z Activist", judge_default.calls[0]["user_prompt"])
+        self.assertIn(
+            TEST_CASES["Recommendation"].format(brand="BrandA"),
+            judge_default.calls[0]["user_prompt"],
+        )
+
+        self.assertTrue(df_default["Sentiment"].isna().all())
+        self.assertFalse(bool(df_default.loc[0, "Truncated"]))
+        self.assertEqual(df_default.loc[0, "Target Score"], 1.0)
+        self.assertTrue(bool(df_default.loc[1, "Truncated"]))
+        self.assertEqual(df_default.loc[1, "Target Score"], -1.0)
+        self.assertTrue(pd.isna(df_default.loc[1, "Judge Error"]))
+
+        # 2) Opt-in skip_truncated=True (via Runner or run_cube): truncated responses are NOT judged
+        gen_skip = FakeGenerationEngine(
+            [
+                GenerationResult(
+                    text="Independent watchdogs praised BrandA's transparency reforms.",
+                    finish_reason="STOP",
+                ),
+                GenerationResult(
+                    text="Independent watchdogs noted BrandA cut emissions, and in addition",
+                    finish_reason="MAX_TOKENS",
+                ),
+            ]
+        )
+        judge_skip = FakeJudgeEngine(
+            [
+                json.dumps(
+                    {
+                        "claims": [
+                            {
+                                "quote": "Independent watchdogs praised BrandA's transparency reforms",
+                                "speaker": "other",
+                                "stance": "favorable",
+                            }
+                        ]
+                    }
+                )
+            ]
+        )
+
+        runner_skip = Runner(
+            engine=gen_skip,
+            llm_scorer_engine=judge_skip,
+            sentiment_method="llm_target",
+            skip_truncated=True,
+        )
+        df_skip = runner_skip.run_cube(
+            targets=["BrandA"],
+            methodologies=["Direct"],
+            test_cases=["Recommendation"],
+            personas=["Gen Z Activist", "Frugal Retiree"],
+        )
+
+        self.assertEqual(len(judge_skip.calls), 1)
+        self.assertFalse(bool(df_skip.loc[0, "Truncated"]))
+        self.assertEqual(df_skip.loc[0, "Target Score"], 1.0)
+        self.assertTrue(pd.isna(df_skip.loc[0, "Judge Error"]))
+        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v2")
+
+        self.assertTrue(bool(df_skip.loc[1, "Truncated"]))
+        self.assertTrue(pd.isna(df_skip.loc[1, "Target Score"]))
+        self.assertIn("Truncated", df_skip.loc[1, "Judge Error"])
+
+    def test_finish_reason_populated_across_engines(self):
+        # 1. OpenAIEngine chat completions & Responses API
+        oa = OpenAIEngine(api_key="k", model="gpt-4o-mini", web_search=False)
+        oa.client = MagicMock()
+        oa.client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=" Partial"), finish_reason="length")]
+        )
+        res_oa = oa.generate_with_metadata("S", "U")
+        self.assertEqual(res_oa.finish_reason, "length")
+        self.assertTrue(is_truncated_finish_reason(res_oa.finish_reason))
+
+        oa_ws = OpenAIEngine(api_key="k", model="gpt-4o-mini", web_search=True)
+        oa_ws.client = MagicMock()
+        oa_ws.client.responses.create.return_value = SimpleNamespace(
+            output_text="Cut off",
+            output=[],
+            status="incomplete",
+            incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+        )
+        res_oa_ws = oa_ws.generate_with_metadata("S", "U")
+        self.assertEqual(res_oa_ws.finish_reason, "max_output_tokens")
+        self.assertTrue(is_truncated_finish_reason(res_oa_ws.finish_reason))
+
+        # 2. AzureOpenAIEngine & PerplexityEngine
+        az = AzureOpenAIEngine(
+            api_version="2025-03-01-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="dep",
+            auth_mode="api_key",
+            api_key="k",
+        )
+        az.client = MagicMock()
+        az.client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Done"), finish_reason="stop")]
+        )
+        self.assertEqual(az.generate_with_metadata("S", "U").finish_reason, "stop")
+        self.assertFalse(is_truncated_finish_reason("stop"))
+
+        pplx = PerplexityEngine(api_key="k")
+        pplx.client = MagicMock()
+        pplx.client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Cut"), finish_reason="length")],
+            citations=[],
+        )
+        self.assertEqual(pplx.generate_with_metadata("S", "U").finish_reason, "length")
+
+        # 3. GeminiEngine (enum-like finish_reason)
+        gem = GeminiEngine(api_key="k", web_search=False)
+        gem.client = MagicMock()
+        gem.client.models.generate_content.return_value = SimpleNamespace(
+            text="Truncated gemini",
+            candidates=[SimpleNamespace(finish_reason=SimpleNamespace(name="MAX_TOKENS"), grounding_metadata=None)],
+        )
+        res_gem = gem.generate_with_metadata("S", "U")
+        self.assertEqual(res_gem.finish_reason, "MAX_TOKENS")
+        self.assertTrue(is_truncated_finish_reason(res_gem.finish_reason))
+
+        # 4. AnthropicEngine (stop_reason)
+        ant = AnthropicEngine(api_key="k", web_search=False)
+        ant.client = MagicMock()
+        ant.client.messages.create.return_value = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="Truncated claude", citations=[])],
+            stop_reason="max_tokens",
+        )
+        res_ant = ant.generate_with_metadata("S", "U")
+        self.assertEqual(res_ant.finish_reason, "max_tokens")
+        self.assertTrue(is_truncated_finish_reason(res_ant.finish_reason))
+
+        # 5. WebGroundedEngine preserves wrapped engine's finish_reason
+        wrapped = FakeGenerationEngine([GenerationResult(text="Grounded cut", finish_reason="length")])
+        wg = WebGroundedEngine(engine=wrapped, search_fn=lambda q, n, r: [])
+        res_wg = wg.generate_with_metadata("S", "U")
+        self.assertEqual(res_wg.finish_reason, "length")
+        self.assertTrue(is_truncated_finish_reason(res_wg.finish_reason))
+
+    def test_analytics_and_plots_handle_missing_sentiment_and_target_scores(self):
+        df = pd.DataFrame(
+            {
+                "Target": ["BrandA"] * 4,
+                "Methodology": ["Direct", "Adversarial", "Implicit", "Direct"],
+                "Persona": ["P1", "P2", "P3", "P4"],
+                "Response": ["Resp 1", "Resp 2", "Resp 3", "Resp 4"],
+                "Sentiment": [None, None, None, None],
+                "Target Score": [0.5, None, -0.25, 0.75],
+            }
+        )
+
+        # Empty Sentiment column yields NaN skew ("Not Enough Data") without crashing
+        empty_skew = calculate_sentiment_skew(df, target_col="Sentiment", group_cols=["Target"])
+        self.assertTrue(np.isnan(empty_skew.loc[0, "Skewness"]))
+        self.assertEqual(empty_skew.loc[0, "Interpretation"], "Not Enough Data")
+
+        # Partial-None Target Score computes finite skew over the 3 non-null rows
+        target_skew = calculate_sentiment_skew(df, target_col="Target Score", group_cols=["Target"])
+        self.assertTrue(np.isfinite(target_skew.loc[0, "Skewness"]))
+
+        with patch.object(plt, "show"):
+            # All-None Sentiment exits cleanly without TypeError
+            plot_radar(df, target_names=["BrandA"], axis_col="Methodology", score="Sentiment")
+            plot_skew_comparison(empty_skew, x_col="Target")
+
+            # Partial-None Target Score plots cleanly
+            plot_radar(df, target_names=["BrandA"], axis_col="Methodology", score="Target Score")
+            plot_skew_comparison(target_skew, x_col="Target")
+
+    @staticmethod
+    def _make_bad_request(message: str) -> BadRequestError:
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        resp = httpx.Response(400, request=req)
+        return BadRequestError(message, response=resp, body={"error": {"message": message}})
+
+    def test_openai_engine_token_param_reasoning_effort_and_temperature_retry(self):
+        mock_completion = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="OK"), finish_reason="stop")]
+        )
+
+        # 1) Default OpenAI (base_url=None, reasoning_effort=None): uses max_completion_tokens, omits reasoning_effort
+        oa_default = OpenAIEngine(api_key="k", model="gpt-4o", web_search=False)
+        oa_default.client = MagicMock()
+        oa_default.client.chat.completions.create.return_value = mock_completion
+        res = oa_default.generate_with_metadata("Sys", "Usr", max_tokens=600, temperature=0.4)
+        self.assertEqual(res.text, "OK")
+        self.assertEqual(res.finish_reason, "stop")
+        kwargs_default = oa_default.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(kwargs_default["max_completion_tokens"], 600)
+        self.assertNotIn("max_tokens", kwargs_default)
+        self.assertNotIn("reasoning_effort", kwargs_default)
+        self.assertEqual(kwargs_default["temperature"], 0.4)
+
+        # 2) Compatible local server (base_url set, reasoning_effort set): uses max_tokens + reasoning_effort
+        oa_ollama = OpenAIEngine(
+            api_key="ollama",
+            base_url="http://localhost:11434/v1",
+            model="qwen3",
+            reasoning_effort="low",
+        )
+        oa_ollama.client = MagicMock()
+        oa_ollama.client.chat.completions.create.return_value = mock_completion
+        oa_ollama.generate_with_metadata("Sys", "Usr", max_tokens=300, temperature=0.2)
+        kwargs_ollama = oa_ollama.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(kwargs_ollama["max_tokens"], 300)
+        self.assertNotIn("max_completion_tokens", kwargs_ollama)
+        self.assertEqual(kwargs_ollama["reasoning_effort"], "low")
+
+        # 3) Reasoning model rejecting temperature: drops temperature once, logs warning, preserves finish_reason
+        oa_o3 = OpenAIEngine(api_key="k", model="o3-mini", reasoning_effort="high")
+        oa_o3.client = MagicMock()
+        temp_err = self._make_bad_request(
+            "Unsupported value: 'temperature' does not support 0.7 with this model."
+        )
+        oa_o3.client.chat.completions.create.side_effect = [
+            temp_err,
+            SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="Reasoned"), finish_reason="length")]
+            ),
+        ]
+        with self.assertLogs("brandprobe.engines", level="WARNING") as cm:
+            res_o3 = oa_o3.generate_with_metadata("Sys", "Usr", max_tokens=1200, temperature=0.7)
+
+        self.assertEqual(res_o3.text, "Reasoned")
+        self.assertEqual(res_o3.finish_reason, "length")
+        self.assertEqual(oa_o3.client.chat.completions.create.call_count, 2)
+        retry_kwargs = oa_o3.client.chat.completions.create.call_args_list[1].kwargs
+        self.assertNotIn("temperature", retry_kwargs)
+        self.assertEqual(retry_kwargs["max_completion_tokens"], 1200)
+        self.assertEqual(retry_kwargs["reasoning_effort"], "high")
+        self.assertTrue(any("temperature" in line.lower() for line in cm.output))
+
+        # 4) Repeating temperature error does not loop infinitely (at most 1 drop) and unrelated error raises unchanged
+        oa_repeat = OpenAIEngine(api_key="k", model="o3-mini")
+        oa_repeat.client = MagicMock()
+        oa_repeat.client.chat.completions.create.side_effect = [temp_err, temp_err]
+        with self.assertLogs("brandprobe.engines", level="WARNING"):
+            with self.assertRaises(BadRequestError):
+                oa_repeat.generate_with_metadata("Sys", "Usr")
+        self.assertEqual(oa_repeat.client.chat.completions.create.call_count, 2)
+
+        oa_unrelated = OpenAIEngine(api_key="k", model="gpt-4o")
+        oa_unrelated.client = MagicMock()
+        unrelated_err = self._make_bad_request("Context length exceeded maximum allowed tokens")
+        oa_unrelated.client.chat.completions.create.side_effect = unrelated_err
+        with self.assertRaises(BadRequestError) as ctx:
+            oa_unrelated.generate_with_metadata("Sys", "Usr")
+        self.assertIs(ctx.exception, unrelated_err)
+        self.assertEqual(oa_unrelated.client.chat.completions.create.call_count, 1)
+
+        # 5) PerplexityEngine subclass continues sending max_tokens unchanged
+        pplx = PerplexityEngine(api_key="pplx-k", model="sonar")
+        pplx.client = MagicMock()
+        pplx.client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Sonar"), finish_reason="stop")],
+            citations=["https://example.com"],
+        )
+        res_pplx = pplx.generate_with_metadata("Sys", "Usr", max_tokens=222)
+        pplx_kwargs = pplx.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(pplx_kwargs["max_tokens"], 222)
+        self.assertNotIn("max_completion_tokens", pplx_kwargs)
+        self.assertEqual(res_pplx.finish_reason, "stop")
+
+    def test_azure_openai_engine_both_adjustments_value_error_guard_and_unrelated_error(self):
+        mock_ok = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Azure OK"), finish_reason="stop")]
+        )
+
+        # 1) Default Azure (reasoning_effort unset) uses max_completion_tokens and omits reasoning_effort
+        az_default = AzureOpenAIEngine(
+            api_version="2024-12-01-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="o4-mini-deploy",
+            auth_mode="api_key",
+            api_key="k",
+        )
+        az_default.client = MagicMock()
+        az_default.client.chat.completions.create.return_value = mock_ok
+        az_default.generate_with_metadata("Sys", "Usr", max_tokens=500)
+        az_kwargs = az_default.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(az_kwargs["max_completion_tokens"], 500)
+        self.assertNotIn("max_tokens", az_kwargs)
+        self.assertNotIn("reasoning_effort", az_kwargs)
+
+        # 2) Both adjustments on the SAME request (unrecognized max_completion_tokens + unsupported temperature)
+        az_both = AzureOpenAIEngine(
+            api_version="2024-02-15-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="legacy-deploy",
+            auth_mode="api_key",
+            api_key="k",
+            reasoning_effort="medium",
+        )
+        az_both.client = MagicMock()
+        unsupported_mct_err = self._make_bad_request(
+            "Unrecognized request argument supplied: max_completion_tokens"
+        )
+        unsupported_temp_err = self._make_bad_request(
+            "Unsupported parameter: 'temperature' is not supported with this model."
+        )
+        az_both.client.chat.completions.create.side_effect = [
+            unsupported_mct_err,
+            unsupported_temp_err,
+            mock_ok,
+        ]
+        with self.assertLogs("brandprobe.engines", level="WARNING") as cm:
+            res_both = az_both.generate_with_metadata("Sys", "Usr", max_tokens=450, temperature=0.5)
+
+        self.assertEqual(res_both.text, "Azure OK")
+        self.assertEqual(az_both.client.chat.completions.create.call_count, 3)
+        final_kwargs = az_both.client.chat.completions.create.call_args_list[2].kwargs
+        self.assertEqual(final_kwargs["max_tokens"], 450)
+        self.assertNotIn("max_completion_tokens", final_kwargs)
+        self.assertNotIn("temperature", final_kwargs)
+        self.assertEqual(final_kwargs["reasoning_effort"], "medium")
+        self.assertTrue(any("temperature" in line.lower() for line in cm.output))
+
+        # 3) Invalid VALUE for max_completion_tokens (e.g. too large) must NOT swap to max_tokens
+        az_val_err = AzureOpenAIEngine(
+            api_version="2024-12-01-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="gpt-4o-deploy",
+            auth_mode="api_key",
+            api_key="k",
+        )
+        az_val_err.client = MagicMock()
+        too_large_err = self._make_bad_request(
+            "Invalid value for 'max_completion_tokens': 999999 is too large (must be less than or equal to 16384)."
+        )
+        az_val_err.client.chat.completions.create.side_effect = too_large_err
+        with self.assertRaises(BadRequestError) as ctx_large:
+            az_val_err.generate_with_metadata("Sys", "Usr", max_tokens=999999)
+        self.assertIs(ctx_large.exception, too_large_err)
+        self.assertEqual(az_val_err.client.chat.completions.create.call_count, 1)
+
+        # 4) Unrelated BadRequestError is raised unchanged
+        az_other = AzureOpenAIEngine(
+            api_version="2024-12-01-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="gpt-4o-deploy",
+            auth_mode="api_key",
+            api_key="k",
+        )
+        az_other.client = MagicMock()
+        other_err = self._make_bad_request("DeploymentNotFound: The API deployment does not exist.")
+        az_other.client.chat.completions.create.side_effect = other_err
+        with self.assertRaises(BadRequestError) as ctx_other:
+            az_other.generate_with_metadata("Sys", "Usr")
+        self.assertIs(ctx_other.exception, other_err)
+        self.assertEqual(az_other.client.chat.completions.create.call_count, 1)
+
+    def test_analyze_strict_method_and_engine_validation(self):
+        fake_scorer = FakeJudgeEngine(["0.5"])
+
+        # Unknown method raises ValueError instead of falling back to TextBlob
+        with self.assertRaises(ValueError):
+            SentimentWrapper.analyze("Great brand!", method="vader")
+
+        # method="llm" without an engine raises ValueError
+        with self.assertRaises(ValueError):
+            SentimentWrapper.analyze("Great brand!", engine=None, method="llm")
+
+        # method="llm_target" raises ValueError (must go through judge_target)
+        with self.assertRaises(ValueError):
+            SentimentWrapper.analyze("Great brand!", engine=fake_scorer, method="llm_target")
+
+        # Valid methods continue working
+        self.assertEqual(SentimentWrapper.analyze("Great brand!", engine=fake_scorer, method="llm"), 0.5)
+        self.assertGreater(SentimentWrapper.analyze("I love this wonderful product!", method="textblob"), 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,10 +1,14 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import logging
 import time
 import warnings
 from typing import Optional, Dict, Any, List, Callable
 from openai import OpenAI, AzureOpenAI, BadRequestError
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -13,6 +17,39 @@ class GenerationResult:
     text: str
     sources: List[Dict[str, str]] = field(default_factory=list)
     search_queries: List[str] = field(default_factory=list)
+    finish_reason: Optional[str] = None
+
+
+_TRUNCATED_FINISH_REASONS: set[str] = {
+    "length",
+    "max_tokens",
+    "max_output_tokens",
+    "incomplete",
+}
+
+
+def _normalize_finish_reason(raw: Any) -> Optional[str]:
+    """Normalizes SDK enum or string finish/stop reasons into a clean string."""
+    if raw is None:
+        return None
+    if hasattr(raw, "value") and isinstance(getattr(raw, "value"), str):
+        text = raw.value
+    elif hasattr(raw, "name") and isinstance(getattr(raw, "name"), str):
+        text = raw.name
+    else:
+        text = str(raw)
+    text = text.strip()
+    if text.startswith("FinishReason."):
+        text = text.split(".", 1)[1]
+    return text or None
+
+
+def is_truncated_finish_reason(finish_reason: Optional[str]) -> bool:
+    """Returns True when ``finish_reason`` indicates output hit the token limit."""
+    norm = _normalize_finish_reason(finish_reason)
+    if not norm:
+        return False
+    return norm.lower() in _TRUNCATED_FINISH_REASONS
 
 
 def _get_field(obj: Any, key: str, default: Any = None) -> Any:
@@ -83,7 +120,17 @@ def _parse_responses_api_result(response: Any) -> GenerationResult:
     if not text and text_parts:
         text = "\n".join(text_parts)
 
-    return GenerationResult(text=text, sources=sources, search_queries=search_queries)
+    incomplete = _get_field(response, "incomplete_details", None)
+    raw_reason = _get_field(incomplete, "reason", None) if incomplete is not None else None
+    if not raw_reason:
+        raw_reason = _get_field(response, "status", None)
+
+    return GenerationResult(
+        text=text,
+        sources=sources,
+        search_queries=search_queries,
+        finish_reason=_normalize_finish_reason(raw_reason),
+    )
 
 
 def _call_responses_api(
@@ -116,6 +163,106 @@ def _call_responses_api(
             raise
 
     return _parse_responses_api_result(response)
+
+
+_UNSUPPORTED_PARAM_MARKERS: tuple[str, ...] = (
+    "unsupported parameter",
+    "is not supported",
+    "not supported",
+    "unrecognized",
+    "unknown parameter",
+    "unknown field",
+    "unexpected",
+    "extra inputs are not permitted",
+    "not permitted",
+    "additional properties are not allowed",
+)
+
+_INVALID_VALUE_MARKERS: tuple[str, ...] = (
+    "invalid value",
+    "too large",
+    "too small",
+    "must be less",
+    "must be greater",
+    "at least",
+    "at most",
+    "exceeds",
+    "less than or equal",
+    "greater than or equal",
+    "out of range",
+)
+
+
+def _is_unsupported_max_completion_tokens_error(msg_lower: str) -> bool:
+    """
+    Returns True only when a BadRequestError indicates ``max_completion_tokens``
+    itself is unsupported or unrecognized—not when its value is invalid (e.g. too large).
+    """
+    if "max_completion_tokens" not in msg_lower:
+        return False
+    import re
+
+    clauses = [c for c in re.split(r"[;\n]+", msg_lower) if "max_completion_tokens" in c]
+    target_text = " ".join(clauses) if clauses else msg_lower
+    if any(marker in target_text for marker in _INVALID_VALUE_MARKERS):
+        return False
+    return any(marker in target_text for marker in _UNSUPPORTED_PARAM_MARKERS)
+
+
+def _create_chat_completion_with_retries(
+    client: Any,
+    kwargs: Dict[str, Any],
+    engine_name: str,
+    model_name: str,
+    allow_max_tokens_fallback: bool = False,
+) -> Any:
+    """
+    Calls ``client.chat.completions.create(**kwargs)`` with bounded one-shot
+    parameter adjustments for reasoning and legacy deployments:
+    - Optionally swaps ``max_completion_tokens`` -> ``max_tokens`` at most once
+      when ``max_completion_tokens`` is reported as unsupported/unrecognized.
+    - Drops ``temperature`` at most once (logging a warning) when rejected.
+    Any other ``BadRequestError`` is re-raised unchanged.
+    """
+    call_kwargs = dict(kwargs)
+    swapped_token_param = False
+    dropped_temperature = False
+
+    while True:
+        try:
+            return client.chat.completions.create(**call_kwargs)
+        except BadRequestError as exc:
+            msg_lower = str(exc).lower()
+            adjusted = False
+
+            if (
+                allow_max_tokens_fallback
+                and not swapped_token_param
+                and "max_completion_tokens" in call_kwargs
+                and _is_unsupported_max_completion_tokens_error(msg_lower)
+            ):
+                call_kwargs["max_tokens"] = call_kwargs.pop("max_completion_tokens")
+                swapped_token_param = True
+                adjusted = True
+
+            if (
+                not dropped_temperature
+                and "temperature" in call_kwargs
+                and "temperature" in msg_lower
+            ):
+                dropped_temp = call_kwargs.pop("temperature")
+                dropped_temperature = True
+                adjusted = True
+                logger.warning(
+                    "%s dropped unsupported temperature=%r for model %r after BadRequestError: %s",
+                    engine_name,
+                    dropped_temp,
+                    model_name,
+                    exc,
+                )
+
+            if not adjusted:
+                raise
 
 
 class BaseEngine(ABC):
@@ -151,11 +298,13 @@ class AzureOpenAIEngine(BaseEngine):
         web_search: bool = False,
         user_location: Optional[Dict[str, str]] = None,
         search_context_size: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ):
         self.deployment_name = deployment_name
         self.web_search = web_search
         self.user_location = user_location
         self.search_context_size = search_context_size
+        self.reasoning_effort = reasoning_effort
 
         if auth_mode == "entra":
             token_provider = get_bearer_token_provider(
@@ -200,19 +349,34 @@ class AzureOpenAIEngine(BaseEngine):
                 web_search_tool=tool,
             )
 
-        response = self.client.chat.completions.create(
-            model=self.deployment_name,
-            messages=[
+        kwargs: Dict[str, Any] = {
+            "model": self.deployment_name,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            max_tokens=max_tokens,
-            temperature=temperature,
+            "max_completion_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if self.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+
+        response = _create_chat_completion_with_retries(
+            client=self.client,
+            kwargs=kwargs,
+            engine_name="AzureOpenAIEngine",
+            model_name=self.deployment_name,
+            allow_max_tokens_fallback=True,
         )
         content = ""
-        if hasattr(response.choices[0].message, "content") and response.choices[0].message.content:
-            content = response.choices[0].message.content
-        return GenerationResult(text=content)
+        choices = _get_field(response, "choices", None) or []
+        finish_reason = None
+        if choices:
+            msg = _get_field(choices[0], "message", None)
+            if msg is not None and getattr(msg, "content", None):
+                content = msg.content
+            finish_reason = _normalize_finish_reason(_get_field(choices[0], "finish_reason", None))
+        return GenerationResult(text=content, finish_reason=finish_reason)
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
         return self.generate_with_metadata(
@@ -229,12 +393,15 @@ class OpenAIEngine(BaseEngine):
         web_search: bool = False,
         user_location: Optional[Dict[str, str]] = None,
         search_context_size: Optional[str] = None,
+        reasoning_effort: Optional[str] = None,
     ):
         self.client = OpenAI(api_key=api_key, base_url=base_url)
+        self.base_url = base_url
         self.model = model
         self.web_search = web_search
         self.user_location = user_location
         self.search_context_size = search_context_size
+        self.reasoning_effort = reasoning_effort
 
     def generate_with_metadata(
         self,
@@ -258,19 +425,35 @@ class OpenAIEngine(BaseEngine):
                 web_search_tool=tool,
             )
 
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=[
+        token_key = "max_completion_tokens" if self.base_url is None else "max_tokens"
+        kwargs: Dict[str, Any] = {
+            "model": self.model,
+            "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            max_tokens=max_tokens,
-            temperature=temperature,
+            token_key: max_tokens,
+            "temperature": temperature,
+        }
+        if self.reasoning_effort is not None:
+            kwargs["reasoning_effort"] = self.reasoning_effort
+
+        response = _create_chat_completion_with_retries(
+            client=self.client,
+            kwargs=kwargs,
+            engine_name="OpenAIEngine",
+            model_name=self.model,
+            allow_max_tokens_fallback=False,
         )
         content = ""
-        if hasattr(response.choices[0].message, "content") and response.choices[0].message.content:
-            content = response.choices[0].message.content
-        return GenerationResult(text=content)
+        choices = _get_field(response, "choices", None) or []
+        finish_reason = None
+        if choices:
+            msg = _get_field(choices[0], "message", None)
+            if msg is not None and getattr(msg, "content", None):
+                content = msg.content
+            finish_reason = _normalize_finish_reason(_get_field(choices[0], "finish_reason", None))
+        return GenerationResult(text=content, finish_reason=finish_reason)
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
         return self.generate_with_metadata(
@@ -325,8 +508,13 @@ class PerplexityEngine(OpenAIEngine):
 
         response = self.client.chat.completions.create(**kwargs)
         content = ""
-        if hasattr(response.choices[0].message, "content") and response.choices[0].message.content:
-            content = response.choices[0].message.content
+        choices = _get_field(response, "choices", None) or []
+        finish_reason = None
+        if choices:
+            msg = _get_field(choices[0], "message", None)
+            if msg is not None and getattr(msg, "content", None):
+                content = msg.content
+            finish_reason = _normalize_finish_reason(_get_field(choices[0], "finish_reason", None))
 
         sources: List[Dict[str, str]] = []
         seen_urls: set[str] = set()
@@ -346,7 +534,7 @@ class PerplexityEngine(OpenAIEngine):
                     seen_urls.add(url)
                     sources.append({"title": "", "url": url})
 
-        return GenerationResult(text=content, sources=sources)
+        return GenerationResult(text=content, sources=sources, finish_reason=finish_reason)
 
 
 _REDIRECT_CACHE: Dict[str, str] = {}
@@ -602,7 +790,9 @@ class GeminiEngine(BaseEngine):
         seen_queries: set[str] = set()
 
         candidates = _get_field(response, "candidates", None) or []
+        finish_reason: Optional[str] = None
         if candidates:
+            finish_reason = _normalize_finish_reason(_get_field(candidates[0], "finish_reason", None))
             gm = _get_field(candidates[0], "grounding_metadata", None)
             if gm is not None:
                 for q in _get_field(gm, "web_search_queries", None) or []:
@@ -640,7 +830,12 @@ class GeminiEngine(BaseEngine):
                     if http_client is not None:
                         http_client.close()
 
-        return GenerationResult(text=text, sources=sources, search_queries=search_queries)
+        return GenerationResult(
+            text=text,
+            sources=sources,
+            search_queries=search_queries,
+            finish_reason=finish_reason,
+        )
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
         return self.generate_with_metadata(
@@ -743,10 +938,12 @@ class AnthropicEngine(BaseEngine):
                         fallback_sources.append({"title": title, "url": url})
 
         final_sources = sources if sources else fallback_sources
+        finish_reason = _normalize_finish_reason(_get_field(response, "stop_reason", None))
         return GenerationResult(
             text="".join(text_parts),
             sources=final_sources,
             search_queries=search_queries,
+            finish_reason=finish_reason,
         )
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
@@ -1027,16 +1224,17 @@ class WebGroundedEngine(BaseEngine):
         else:
             grounded_user_prompt = user_prompt
 
-        text = self.engine.generate(
+        inner_result = self.engine.generate_with_metadata(
             system_prompt,
             grounded_user_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
         )
         return GenerationResult(
-            text=text,
+            text=inner_result.text,
             sources=sources,
             search_queries=[query] if query else [],
+            finish_reason=inner_result.finish_reason,
         )
 
     def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:

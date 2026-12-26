@@ -36,8 +36,10 @@ from brandprobe import (
     WebGroundedEngine,
 )
 
-# Example 1: Standard OpenAI (e.g. GPT-4o)
+# Example 1: Standard OpenAI (e.g. GPT-4o, or reasoning models like o3-mini / o4-mini)
 generation_engine = OpenAIEngine(api_key="sk-...", model="gpt-4o")
+# Optional reasoning_effort ("low", "medium", "high") for OpenAI / Azure reasoning models:
+# reasoning_engine = OpenAIEngine(api_key="sk-...", model="o4-mini", reasoning_effort="medium")
 
 # Example 2: Local Ollama Model
 # Assume Ollama is running locally on port 11434
@@ -122,10 +124,10 @@ grounded_ollama = WebGroundedEngine(
 > **Note on `WebGroundedEngine` reliability:** By default, `WebGroundedEngine` distills conversational prompts into clean keyword queries, caches identical searches across cube personas/methodologies (reducing rate limits and keeping evidence consistent), and automatically falls back across `ddgs` text/JSON news endpoints—or gracefully falls back to ungrounded generation with a warning if all search retries fail.
 
 ### 1.3 The Scoring / Judging Engine (Optional)
-If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction.
+If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction (including OpenAI/Azure reasoning models—unsupported `temperature` parameters are automatically dropped with a logged warning).
 
 ```python
-# Create a dedicated scorer model
+# Create a dedicated scorer model (optional reasoning_effort for OpenAI/Azure reasoning deployments)
 scoring_engine = OpenAIEngine(api_key="sk-...", model="gpt-4-turbo")
 ```
 
@@ -133,7 +135,7 @@ scoring_engine = OpenAIEngine(api_key="sk-...", model="gpt-4-turbo")
 
 ## 2. Choosing How Sentiment is Calculated (The Tier System)
 
-BrandProbe categorizes sentiment calculation into three tiers, balancing speed, local privacy, and deep reasoning.
+BrandProbe categorizes sentiment calculation into four tiers, balancing speed, local privacy, holistic LLM scoring, and target-conditioned claim auditing.
 
 **Tier 1: Deterministic NLP (TextBlob - Fastest & Default)**
 This tier is completely local, requires no heavy models, and computes almost instantly. It is deterministic, relying on word polarity. Use this for rapid prototyping.
@@ -152,10 +154,25 @@ This tier uses a local HuggingFace Transformer (`cardiffnlp/twitter-roberta-base
 runner = Runner(engine=generation_engine, sentiment_method="roberta")
 ```
 
-**Tier 3: LLM as a Judge (Highest Nuance)**
-If you pass a scoring engine, BrandProbe asks the LLM to read the response and assign a polarity score from `-1.0` to `1.0`. This handles deep sarcasm and complex context but requires API calls.
+**Tier 3: LLM as a Judge (Holistic Text Polarity)**
+If you pass a scoring engine with `sentiment_method="llm"`, BrandProbe asks the LLM to read the response and assign an overall polarity score from `-1.0` to `1.0`. This handles deep sarcasm and complex context but evaluates the text as a whole without separating who is being criticized.
 ```python
 runner = Runner(engine=generation_engine, llm_scorer_engine=scoring_engine, sentiment_method="llm")
+```
+
+**Tier 4: Target-Conditioned Claim Judge (`llm_target` - Recommended for Entity & Comparative Audits)**
+Requires `llm_scorer_engine`. Instead of scoring overall text tone, `SentimentWrapper.judge_target` (`RUBRIC_VERSION = "target-v2"`) sends only the `TARGET`, `QUESTION`, and response `<TEXT>` (never the persona) to the judge LLM (`temperature=0`, `max_tokens=8000`), extracts verbatim claims about the target, verifies every quote against the response text (ignoring case, whitespace, and markdown asterisks), and attributes `speaker` by **whose assertion it is** (not who wrote the response) while keeping `stance` (how the claim evaluates the target itself) separate:
+- `speaker="target"`: anything the target or its members say, propose, accuse, or defend—including indirect reports such as `"X argues"` or `"X criticized"` (counted in `Self Claims` and excluded from scoring so attacking a rival is `"neutral"` and self-praise never inflates the score).
+- `speaker="other"`: assessments by anyone else, including the author of the response, critics, or regulators (`favorable`, `unfavorable`, or `neutral`—with reported wrongdoing or failures by the target labeled `unfavorable` even when worded factually, while plain descriptions of proposals/statements remain `neutral`), scored in Python as `(favorable - unfavorable) / total` (`None` when there are zero third-party claims or on parse/engine failures, avoiding false `0.0` neutral scores).
+
+In `"llm_target"` mode, `"Sentiment"` is left empty (`NaN`), and `Runner` writes `"Target Score"`, `"Third Party Claims"`, `"Self Claims"`, `"Rejected Claims"`, `"Target Claims"`, `"Judge Error"`, and `"Judge Rubric"`. Truncated responses are flagged via `"Truncated"` and are still judged by default; pass `skip_truncated=True` (on `Runner` or `run_cube`) to skip judging truncated outputs.
+```python
+runner = Runner(
+    engine=generation_engine,
+    llm_scorer_engine=scoring_engine,
+    sentiment_method="llm_target",
+    skip_truncated=False,  # Default: judge truncated responses too; set True to skip them
+)
 ```
 
 ---
@@ -235,8 +252,9 @@ print(df.head())
 ### Tips for Execution
 - **Methodologies**: "Direct" answers plainly. "Adversarial" asks the persona to assume the worst. "Implicit" asks the persona to respond creatively via a narrative.
 - **Statelessness**: Every row generated during `run_cube` is strictly stateless. No conversational context is retained between prompts.
+- **Truncation Tracking**: Every row includes a boolean `Truncated` column derived from the engine's `finish_reason` (e.g., `length`, `MAX_TOKENS`, `max_tokens`, `max_output_tokens`). Truncated responses are scored/judged by default; pass `skip_truncated=True` to `Runner(...)` or `runner.run_cube(...)` to leave truncated rows unscored.
 - **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), `Source Titles` (aligned list of site/page titles), `Source Domains` (clean publisher domains without `www.`, automatically falling back to `Source Titles` if a Gemini proxy URL cannot be resolved), and `Search Queries`. When using a grounded engine, you can run `df.explode("Source Domains")` or `df.explode("Sources")` to audit which publishers appear most often for each brand and how they correlate with sentiment. BrandProbe also exports `resolve_grounding_url(url)` and `extract_source_domain(url, title)` for post-processing previously saved DataFrames.
-- **Data Analysis**: Because the output is a standard pandas DataFrame (`df`), you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment heatmaps by Persona vs Target immediately after generation. 
+- **Data Analysis**: Because the output is a standard pandas DataFrame (`df`), you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment heatmaps by Persona vs Target immediately after generation. When using `sentiment_method="llm_target"`, pass `target_col="Target Score"` to `calculate_sentiment_skew(...)` and `score="Target Score"` to `plot_radar(...)`. 
 
 ---
 
