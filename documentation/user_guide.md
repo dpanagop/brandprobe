@@ -97,7 +97,7 @@ grounded_gemini = GeminiEngine(
     api_key="your-gemini-key",
     model="gemini-2.5-flash",
     web_search=True,
-    resolve_redirects=True,  # optional: resolves Gemini's grounding redirect URLs to final URLs
+    resolve_redirects=True,  # default: resolves Gemini grounding proxy URLs via Location headers
 )
 
 # Option D: Perplexity Sonar (always web-grounded)
@@ -235,7 +235,7 @@ print(df.head())
 ### Tips for Execution
 - **Methodologies**: "Direct" answers plainly. "Adversarial" asks the persona to assume the worst. "Implicit" asks the persona to respond creatively via a narrative.
 - **Statelessness**: Every row generated during `run_cube` is strictly stateless. No conversational context is retained between prompts.
-- **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), `Source Titles` (aligned list of site/page titles—especially useful for Gemini grounding results), and `Search Queries`. When using a grounded engine, you can run `df.explode("Sources")` to audit which websites appear most often for each brand and how they correlate with sentiment.
+- **Grounding Columns**: The returned DataFrame includes `Source Count`, `Sources` (list of cited URLs), `Source Titles` (aligned list of site/page titles), `Source Domains` (clean publisher domains without `www.`, automatically falling back to `Source Titles` if a Gemini proxy URL cannot be resolved), and `Search Queries`. When using a grounded engine, you can run `df.explode("Source Domains")` or `df.explode("Sources")` to audit which publishers appear most often for each brand and how they correlate with sentiment. BrandProbe also exports `resolve_grounding_url(url)` and `extract_source_domain(url, title)` for post-processing previously saved DataFrames.
 - **Data Analysis**: Because the output is a standard pandas DataFrame (`df`), you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment heatmaps by Persona vs Target immediately after generation. 
 
 ---
@@ -301,7 +301,7 @@ print(skew_df.head())
 ```
 
 ### 6.2 Dynamic Radar Charts, UMAP & Skew Plotting
-BrandProbe includes built-in functions to visualize complex LLM behavior, including dynamic radar charts, 2D semantic maps, and dimensional skewness grouping.
+BrandProbe includes built-in functions to visualize complex LLM behavior, including dynamic radar charts (with configurable `score_scale`, defaulting to `1.0` for `-1` to `1` or e.g. `100` for `-100` to `100`), 2D semantic maps, and dimensional skewness grouping.
 
 ```python
 from brandprobe.visualizations import plot_radar, plot_semantic_map, plot_skew_comparison
@@ -313,6 +313,7 @@ plot_radar(
     axis_col='Methodology',
     score='Sentiment',
     target_variable='Target',
+    score_scale=100, # Display sentiment from -100 to 100
     save_path='radar_comparison.png' # Leave empty to display inline
 )
 

@@ -15,7 +15,8 @@ This module defines how BrandProbe communicates with AI models and captures web-
   - **Optional Web Search (`web_search=True`)** with optional `user_location` and `search_context_size`: routes calls through the Responses API (`client.responses.create` with `tools=[{"type": "web_search", ...}]`), extracts deduplicated `url_citation` sources and `web_search_call` queries, and automatically retries without `temperature` if a model rejects it.
 - **`OpenAIEngine`**: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via `base_url`), with the same optional `web_search`, `user_location`, and `search_context_size` Responses API support.
 - **`PerplexityEngine`**: Subclass of `OpenAIEngine` targeting `https://api.perplexity.ai` (default `model="sonar"`), forwarding optional `user_location` / `search_context_size` via `extra_body["web_search_options"]` and extracting `search_results` / `citations`.
-- **`GeminiEngine`**: Wraps the `google-genai` SDK (`gemini-2.5-flash` default). When `web_search=True`, attaches `types.Tool(google_search=types.GoogleSearch())`, extracts `web_search_queries` and `grounding_chunks` from `grounding_metadata`, and optionally resolves Google redirect URLs via `resolve_redirects=True`.
+- **`GeminiEngine`**: Wraps the `google-genai` SDK (`gemini-2.5-flash` default). When `web_search=True`, attaches `types.Tool(google_search=types.GoogleSearch())`, extracts `web_search_queries` and `grounding_chunks` from `grounding_metadata`, and resolves Google's `vertexaisearch.cloud.google.com/grounding-api-redirect/...` proxy URLs by default (`resolve_redirects=True`) via non-following `GET` requests (`Location` header) with connection reuse and in-memory token caching—without connecting to or downloading destination publisher pages.
+- **`resolve_grounding_url(url, timeout=5.0)` & `extract_source_domain(url, title="")`**: Exported grounding utilities that resolve Gemini grounding proxy URLs via `Location` headers and extract normalized publisher domains (stripping `www.` and falling back to `chunk.web.title` when a proxy URL remains unresolved).
 - **`AnthropicEngine`**: Wraps the `anthropic` SDK (`claude-sonnet-4-5` default). When `web_search=True`, attaches Anthropic's `web_search_20250305` server tool (with optional `user_location` and `max_uses`), and extracts inline citation URLs/titles (with `web_search_tool_result` fallback) and `server_tool_use` search queries.
 - **`WebGroundedEngine`**: A generic search-then-answer wrapper that adds web grounding to **any** `BaseEngine` (such as local Ollama models) using `ddgs` (free, no API key):
   - **Keyword distillation (`distill_query=True`)**: Strips conversational boilerplate into concise keyword search queries while preserving capitalized entity/brand names.
@@ -44,7 +45,7 @@ The `Runner` orchestrates the execution of the 3D Cube.
   1. Formats the system and user prompts using `probers.render_prompt`.
   2. Calls `self.engine.generate_with_metadata()` statelessly (no conversation history), capturing text, cited URLs, and search queries.
   3. Passes the response to `SentimentWrapper` and `ReliabilityLayer`.
-  4. Appends the metrics (including `Source Count`, `Sources`, `Source Titles`, and `Search Queries`) into a list and returns a structured `pandas.DataFrame`.
+  4. Appends the metrics (including `Source Count`, `Sources`, `Source Titles`, `Source Domains`, and `Search Queries`) into a list and returns a structured `pandas.DataFrame`.
 - **`_apply_methodology(base_persona, methodology) -> str`**: A backward-compatible wrapper method that delegates to `probers.apply_methodology`.
 
 
@@ -55,7 +56,7 @@ This module introduces automated semantic analysis using local embeddings.
 
 ### 1.6 `visualizations.py` (The Charting Layer)
 This module provides dynamic charting for presentation and qualitative review.
-- **`plot_radar(df, target_names, axis_col, score='Sentiment', target_variable='Target', ...)`**: Generates a dynamic radar chart using `matplotlib` polar projection, smoothly comparing selected Targets across dynamic categorical axes (e.g., Personas or Methodologies). Optimized for sentiment ranges from -1 to 1 (visualized from -1.1 to 1.1).
+- **`plot_radar(df, target_names, axis_col, score='Sentiment', target_variable='Target', save_path=None, score_scale=1.0, ...)`**: Generates a dynamic radar chart using `matplotlib` polar projection, smoothly comparing selected Targets across dynamic categorical axes (e.g., Personas or Methodologies). Scores are multiplied by a positive, finite `score_scale` for display; the default is 1.0 (visualized from -1.1 to 1.1), while 100 displays sentiment on a -100 to 100 scale.
 - **`plot_semantic_map(df, target_filter, color_by, target_variable='Target', ...)`**: Generates a 2D map. It generates local `all-MiniLM-L6-v2` embeddings, squashes them down to 2 dimensions using `umap-learn`, and plots a scatter graph with `seaborn` colored by a desired parameter.
 - **`plot_skew_comparison(skew_df, x_col, hue_col, ...)`**: Generates a Bar Chart displaying the calculated Skewness for different groupings (e.g., comparing Targets side-by-side grouped by Persona) complete with analytical threshold lines at 0.5 and -0.5.
 
@@ -105,9 +106,15 @@ A testing suite to validate prompt-rendering logic, ID generation correctness, d
 A mock-based unit test suite verifying all web-grounded engines without incurring API calls:
 - OpenAI and Azure OpenAI Responses API `web_search` tool construction, optional `user_location` / `search_context_size`, citation/query extraction, and automatic `temperature` fallback.
 - `PerplexityEngine` localization (`extra_body`) and citation extraction.
-- `GeminiEngine` Google Search tool configuration, `grounding_metadata` parsing, and optional redirect URL resolution (`resolve_redirects=True`).
+- `GeminiEngine` Google Search tool configuration, `grounding_metadata` parsing, default non-following redirect URL resolution (`resolve_redirects=True` via `Location` headers), multi-token URL deduplication, timeout fallback, and `extract_source_domain()` domain fallback.
 - `AnthropicEngine` `web_search_20250305` tool configuration (`user_location`, `max_uses`), citation parsing, and `server_tool_use` search query extraction.
-- `WebGroundedEngine` query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and `Runner.run_cube(..., max_tokens=...)` metadata columns (`Source Count`, `Sources`, `Source Titles`, `Search Queries`) + citation URL cleaning.
+- `WebGroundedEngine` query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and `Runner.run_cube(..., max_tokens=...)` metadata columns (`Source Count`, `Sources`, `Source Titles`, `Source Domains`, `Search Queries`) + citation URL cleaning.
+
+### 2.6 `test_radar_scale.py` (Radar Chart Scaling Testing)
+A unit test suite using a headless `matplotlib` (`Agg`) backend to verify `plot_radar(..., score_scale=...)`:
+- Confirms `score_scale=100` scales plotted radial values, circular grid ticks (`-100, -50, 0, 50, 100`), and `ylim` (`-110` to `110`).
+- Verifies default `score_scale=1.0` preserves the `-1.1` to `1.1` axis range.
+- Validates that `0`, negative numbers, `inf`, and `nan` raise a `ValueError`.
 
 ## 3. Extending BrandProbe: Adding New LLM Connections
 

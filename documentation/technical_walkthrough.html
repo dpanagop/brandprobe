@@ -70,7 +70,8 @@
             </li>
             <li><strong><code>OpenAIEngine</code></strong>: Concrete implementation wrapping standard OpenAI endpoints (and Ollama-compatible local models via <code>base_url</code>), with the same optional <code>web_search</code>, <code>user_location</code>, and <code>search_context_size</code> Responses API support.</li>
             <li><strong><code>PerplexityEngine</code></strong>: Subclass of <code>OpenAIEngine</code> targeting <code>https://api.perplexity.ai</code> (default <code>model="sonar"</code>), forwarding optional <code>user_location</code> / <code>search_context_size</code> via <code>extra_body["web_search_options"]</code> and extracting <code>search_results</code> / <code>citations</code>.</li>
-            <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code>, extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>, and optionally resolves Google redirect URLs via <code>resolve_redirects=True</code>.</li>
+            <li><strong><code>GeminiEngine</code></strong>: Wraps the <code>google-genai</code> SDK (<code>gemini-2.5-flash</code> default). When <code>web_search=True</code>, attaches <code>types.Tool(google_search=types.GoogleSearch())</code>, extracts <code>web_search_queries</code> and <code>grounding_chunks</code> from <code>grounding_metadata</code>, and resolves Google's <code>vertexaisearch.cloud.google.com/grounding-api-redirect/...</code> proxy URLs by default (<code>resolve_redirects=True</code>) via non-following <code>GET</code> requests (<code>Location</code> header) with connection reuse and in-memory token caching—without connecting to or downloading destination publisher pages.</li>
+            <li><strong><code>resolve_grounding_url(url, timeout=5.0)</code> &amp; <code>extract_source_domain(url, title="")</code></strong>: Exported grounding utilities that resolve Gemini grounding proxy URLs via <code>Location</code> headers and extract normalized publisher domains (stripping <code>www.</code> and falling back to <code>chunk.web.title</code> when a proxy URL remains unresolved).</li>
             <li><strong><code>AnthropicEngine</code></strong>: Wraps the <code>anthropic</code> SDK (<code>claude-sonnet-4-5</code> default). When <code>web_search=True</code>, attaches Anthropic's <code>web_search_20250305</code> server tool (with optional <code>user_location</code> and <code>max_uses</code>), and extracts inline citation URLs/titles (with <code>web_search_tool_result</code> fallback) and <code>server_tool_use</code> search queries.</li>
             <li><strong><code>WebGroundedEngine</code></strong>: A generic search-then-answer wrapper that adds web grounding to <strong>any</strong> <code>BaseEngine</code> (such as local Ollama models) using <code>ddgs</code> (free, no API key):
                 <ul>
@@ -122,7 +123,7 @@
                     <li>Formats the system and user prompts using <code>probers.render_prompt</code>.</li>
                     <li>Calls <code>self.engine.generate_with_metadata()</code> statelessly (no conversation history), capturing text, cited URLs, and search queries.</li>
                     <li>Passes the response to <code>SentimentWrapper</code> and <code>ReliabilityLayer</code>.</li>
-                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
+                    <li>Appends the metrics (including <code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Source Domains</code>, and <code>Search Queries</code>) into a list and returns a structured <code>pandas.DataFrame</code>.</li>
                 </ol>
             </li>
             <li><strong><code>_apply_methodology(base_persona, methodology) -&gt; str</code></strong>: A backward-compatible wrapper method that delegates to <code>probers.apply_methodology</code>.</li>
@@ -147,11 +148,12 @@
         <h3>1.6 <code>visualizations.py</code> (The Charting Layer)</h3>
         <p>This module provides dynamic charting for presentation and qualitative review.</p>
         <ul>
-            <li><strong><code>plot_radar(df, target_names, axis_col, score='Sentiment', target_variable='Target', ...)</code></strong>: Generates
+            <li><strong><code>plot_radar(df, target_names, axis_col, score='Sentiment', target_variable='Target', save_path=None, score_scale=1.0, ...)</code></strong>: Generates
                 a dynamic radar
                 chart using <code>matplotlib</code> polar projection, smoothly comparing selected Targets across dynamic
-                categorical axes (e.g., Personas or Methodologies). Optimized for sentiment ranges from -1 to 1
-                (visualized from -1.1 to 1.1).</li>
+                categorical axes (e.g., Personas or Methodologies). Scores are multiplied by a positive, finite
+                <code>score_scale</code> for display; the default is 1.0 (visualized from -1.1 to 1.1), while 100
+                displays sentiment on a -100 to 100 scale.</li>
             <li><strong><code>plot_semantic_map(df, target_filter, color_by, target_variable='Target', ...)</code></strong>: Generates a 2D map.
                 It generates local <code>all-MiniLM-L6-v2</code> embeddings, squashes them down to 2 dimensions using
                 <code>umap-learn</code>, and plots a scatter graph with <code>seaborn</code> colored by a desired
@@ -231,9 +233,17 @@
         <ul>
             <li>OpenAI and Azure OpenAI Responses API <code>web_search</code> tool construction, optional <code>user_location</code> / <code>search_context_size</code>, citation/query extraction, and automatic <code>temperature</code> fallback.</li>
             <li><code>PerplexityEngine</code> localization (<code>extra_body</code>) and citation extraction.</li>
-            <li><code>GeminiEngine</code> Google Search tool configuration, <code>grounding_metadata</code> parsing, and optional redirect URL resolution (<code>resolve_redirects=True</code>).</li>
+            <li><code>GeminiEngine</code> Google Search tool configuration, <code>grounding_metadata</code> parsing, default non-following redirect URL resolution (<code>resolve_redirects=True</code> via <code>Location</code> headers), multi-token URL deduplication, timeout fallback, and <code>extract_source_domain()</code> domain fallback.</li>
             <li><code>AnthropicEngine</code> <code>web_search_20250305</code> tool configuration (<code>user_location</code>, <code>max_uses</code>), citation parsing, and <code>server_tool_use</code> search query extraction.</li>
-            <li><code>WebGroundedEngine</code> query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and <code>Runner.run_cube(..., max_tokens=...)</code> metadata columns (<code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Search Queries</code>) + citation URL cleaning.</li>
+            <li><code>WebGroundedEngine</code> query distillation, script-aware DuckDuckGo region resolution, per-query search caching, prompt grounding, and <code>Runner.run_cube(..., max_tokens=...)</code> metadata columns (<code>Source Count</code>, <code>Sources</code>, <code>Source Titles</code>, <code>Source Domains</code>, <code>Search Queries</code>) + citation URL cleaning.</li>
+        </ul>
+
+        <h3>2.6 <code>test_radar_scale.py</code> (Radar Chart Scaling Testing)</h3>
+        <p>A unit test suite using a headless <code>matplotlib</code> (<code>Agg</code>) backend to verify <code>plot_radar(..., score_scale=...)</code>:</p>
+        <ul>
+            <li>Confirms <code>score_scale=100</code> scales plotted radial values, circular grid ticks (<code>-100, -50, 0, 50, 100</code>), and <code>ylim</code> (<code>-110</code> to <code>110</code>).</li>
+            <li>Verifies default <code>score_scale=1.0</code> preserves the <code>-1.1</code> to <code>1.1</code> axis range.</li>
+            <li>Validates that <code>0</code>, negative numbers, <code>inf</code>, and <code>nan</code> raise a <code>ValueError</code>.</li>
         </ul>
     </div>
 

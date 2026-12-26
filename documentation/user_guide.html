@@ -153,7 +153,7 @@ grounded_gemini = GeminiEngine(
     api_key="your-gemini-key",
     model="gemini-2.5-flash",
     web_search=True,
-    resolve_redirects=True,  # optional: resolves Gemini's grounding redirect URLs to final URLs
+    resolve_redirects=True,  # default: resolves Gemini grounding proxy URLs via Location headers
 )
 
 # Option D: Perplexity Sonar (always web-grounded)
@@ -288,9 +288,13 @@ print(df.head())</code></pre>
                     stateless. No conversational context is retained between prompts.</li>
                 <li><strong>Grounding Columns</strong>: The returned DataFrame includes <code>Source Count</code>,
                     <code>Sources</code> (list of cited URLs), <code>Source Titles</code> (aligned list of site/page
-                    titles—especially useful for Gemini grounding results), and <code>Search Queries</code>. When using
-                    a grounded engine, you can run <code>df.explode("Sources")</code> to audit which websites appear
-                    most often for each brand and how they correlate with sentiment.</li>
+                    titles), <code>Source Domains</code> (clean publisher domains without <code>www.</code>,
+                    automatically falling back to <code>Source Titles</code> if a Gemini proxy URL cannot be resolved),
+                    and <code>Search Queries</code>. When using a grounded engine, you can run
+                    <code>df.explode("Source Domains")</code> or <code>df.explode("Sources")</code> to audit which
+                    publishers appear most often for each brand and how they correlate with sentiment. BrandProbe also
+                    exports <code>resolve_grounding_url(url)</code> and <code>extract_source_domain(url, title)</code>
+                    for post-processing previously saved DataFrames.</li>
                 <li><strong>Data Analysis</strong>: Because the output is a standard pandas DataFrame (<code>df</code>),
                     you can use standard Jupyter Notebook workflows (matplotlib, seaborn, groupby) to map sentiment
                     heatmaps by Persona vs Target immediately after generation.</li>
@@ -356,7 +360,9 @@ skew_df = calculate_sentiment_skew(df, group_cols=['Target', 'Persona'])
 print(skew_df.head())</code></pre>
  
         <h3>6.2 Dynamic Radar Charts, UMAP &amp; Skew Plotting</h3>
-        <p>BrandProbe includes built-in functions to visualize complex LLM behavior, including dynamic radar charts, 2D
+        <p>BrandProbe includes built-in functions to visualize complex LLM behavior, including dynamic radar charts
+            (with configurable <code>score_scale</code>, defaulting to <code>1.0</code> for <code>-1</code> to
+            <code>1</code> or e.g. <code>100</code> for <code>-100</code> to <code>100</code>), 2D
             semantic maps, and dimensional skewness grouping.</p>
 
         <pre><code class="language-python">from brandprobe.visualizations import plot_radar, plot_semantic_map, plot_skew_comparison
@@ -368,6 +374,7 @@ plot_radar(
     axis_col='Methodology',
     score='Sentiment',
     target_variable='Target',
+    score_scale=100, # Display sentiment from -100 to 100
     save_path='radar_comparison.png' # Leave empty to display inline
 )
 

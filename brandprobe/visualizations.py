@@ -15,12 +15,22 @@ def _get_st_model():
     return _ST_MODEL
 
 
-def plot_radar(df: pd.DataFrame, target_names: list[str], axis_col: str, 
-               score: str = 'Sentiment', target_variable: str = 'Target', save_path: str | None = None) -> None:
+def plot_radar(
+    df: pd.DataFrame,
+    target_names: list[str],
+    axis_col: str,
+    score: str = 'Sentiment',
+    target_variable: str = 'Target',
+    save_path: str | None = None,
+    score_scale: float = 1.0,
+) -> None:
     """
     Creates a dynamic radar chart comparing different targets across N categories.
-    Optimized for sentiment scores ranging from -1 to 1.
+    Scores are scaled for display; the default scale is -1 to 1.
     """
+    if not np.isfinite(score_scale) or score_scale <= 0:
+        raise ValueError("score_scale must be a positive finite number.")
+
     # 1. Filter and group the data
     plot_df = df[df[target_variable].isin(target_names)]
     
@@ -49,14 +59,13 @@ def plot_radar(df: pd.DataFrame, target_names: list[str], axis_col: str,
     # Draw axis lines and labels
     plt.xticks(angles[:-1], categories, color='black', size=11)
     
-    # 4. Handle the -1 to 1 Sentiment Range
-    # We set the limit slightly beyond -1/1 for visual breathing room
-    ax.set_ylim(-1.1, 1.1) 
+    # Leave visual breathing room beyond the scaled sentiment range.
+    ax.set_ylim(-1.1 * score_scale, 1.1 * score_scale)
     
     # Draw circular grid lines at specific intervals
-    grid_values = [-1.0, -0.5, 0, 0.5, 1.0]
+    grid_values = [value * score_scale for value in [-1.0, -0.5, 0, 0.5, 1.0]]
     ax.set_rlabel_position(0)
-    plt.yticks(grid_values, [str(v) for v in grid_values], color="grey", size=8)
+    plt.yticks(grid_values, [f"{value:g}" for value in grid_values], color="grey", size=8)
     
     # Add a bold "Neutral/Zero" line to help distinguish positive from negative
     ax.plot(np.linspace(0, 2*np.pi, 100), np.zeros(100), color='black', 
@@ -65,7 +74,7 @@ def plot_radar(df: pd.DataFrame, target_names: list[str], axis_col: str,
     # 5. Plot each Target
     for target in target_names:
         if target in grouped.index:
-            values = grouped.loc[target].values.tolist()
+            values = (grouped.loc[target].values * score_scale).tolist()
             # Handle potential NaNs in the pivot table
             if any(pd.isna(values)):
                 print(f"Warning: Target '{target}' has missing data for some categories. Result may look broken.")
@@ -75,7 +84,12 @@ def plot_radar(df: pd.DataFrame, target_names: list[str], axis_col: str,
             line, = ax.plot(angles, values, linewidth=2, linestyle='solid', label=target)
             ax.fill(angles, values, alpha=0.15)
             
-    plt.title(f'Comparison of {target_variable} across {axis_col}\n({score} Scale: -1 to 1)', size=14, pad=30)
+    plt.title(
+        f'Comparison of {target_variable} across {axis_col}\n'
+        f'({score} Scale: {-score_scale:g} to {score_scale:g})',
+        size=14,
+        pad=30,
+    )
     plt.legend(loc='upper right', bbox_to_anchor=(1.2, 1.1))
     
     # 6. Save or Show
