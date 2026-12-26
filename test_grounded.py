@@ -13,7 +13,10 @@ from brandprobe import (
     PerplexityEngine,
     Runner,
     WebGroundedEngine,
+    extract_source_domain,
+    resolve_grounding_url,
 )
+from brandprobe.engines import _REDIRECT_CACHE
 from brandprobe.scorers import SentimentWrapper
 
 
@@ -192,6 +195,7 @@ def test_runner_with_grounded_engine_and_max_tokens():
     assert df.loc[0, "Source Count"] == 1
     assert df.loc[0, "Sources"] == ["https://review.example.com/a"]
     assert df.loc[0, "Source Titles"] == ["Review"]
+    assert df.loc[0, "Source Domains"] == ["review.example.com"]
     assert df.loc[0, "Search Queries"] == ["BrandA reviews"]
     assert "https://review.example.com/a" in df.loc[0, "Response"]
     assert df.loc[0, "Sentiment"] > 0.0
@@ -239,14 +243,21 @@ def test_gemini_engine_with_google_search():
 
 
 def test_gemini_engine_resolve_redirects():
+    _REDIRECT_CACHE.clear()
+    # resolve_redirects must default to True
     engine = GeminiEngine(
         api_key="test-gemini-key",
         model="gemini-2.5-flash",
         web_search=True,
-        resolve_redirects=True,
     )
+    assert engine.resolve_redirects is True
     engine.client = MagicMock()
-    redirect_url = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/ABC123"
+
+    redirect_url_1 = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_ONE"
+    redirect_url_2 = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_TWO_SAME_ARTICLE"
+    redirect_url_fail = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/TOKEN_TIMEOUT"
+    resolved_article = "https://www.visitgreece.gr/islands/cyclades/santorini/"
+
     engine.client.models.generate_content.return_value = SimpleNamespace(
         text="Santorini is popular.",
         candidates=[
@@ -257,28 +268,88 @@ def test_gemini_engine_resolve_redirects():
                         SimpleNamespace(
                             web=SimpleNamespace(
                                 title="visitgreece.gr",
-                                uri=redirect_url,
+                                uri=redirect_url_1,
                             )
-                        )
+                        ),
+                        SimpleNamespace(
+                            web=SimpleNamespace(
+                                title="visitgreece.gr",
+                                uri=redirect_url_2,
+                            )
+                        ),
+                        SimpleNamespace(
+                            web=SimpleNamespace(
+                                title="reuters.com",
+                                uri=redirect_url_fail,
+                            )
+                        ),
                     ],
                 )
             )
         ],
     )
 
-    with patch(
-        "brandprobe.engines._resolve_redirect_url",
-        return_value="https://www.visitgreece.gr/islands/cyclades/santorini/",
-    ) as mock_resolve:
+    def fake_get(url: str):
+        req = httpx.Request("GET", url)
+        if url in (redirect_url_1, redirect_url_2):
+            return httpx.Response(302, headers={"Location": resolved_article}, request=req)
+        raise httpx.ConnectTimeout("Simulated timeout", request=req)
+
+    mock_http_client = MagicMock()
+    mock_http_client.__enter__.return_value = mock_http_client
+    mock_http_client.get.side_effect = fake_get
+
+    with patch("httpx.Client", return_value=mock_http_client) as mock_client_cls:
         result = engine.generate_with_metadata("Sys", "User")
 
-    mock_resolve.assert_called_once_with(redirect_url, timeout=5.0)
+    # Verify non-following httpx.Client(follow_redirects=False, ...) was used
+    mock_client_cls.assert_called_once_with(follow_redirects=False, timeout=5.0)
+    # Verify target publisher URL was never requested — only Google's redirect URLs
+    requested_urls = [call.args[0] for call in mock_http_client.get.call_args_list]
+    assert requested_urls == [redirect_url_1, redirect_url_2, redirect_url_fail]
+    assert resolved_article not in requested_urls
+
+    # TOKEN_ONE and TOKEN_TWO_SAME_ARTICLE deduplicate to one resolved source;
+    # TOKEN_TIMEOUT falls back to raw redirect URL while preserving title="reuters.com"
     assert result.sources == [
         {
             "title": "visitgreece.gr",
-            "url": "https://www.visitgreece.gr/islands/cyclades/santorini/",
-        }
+            "url": resolved_article,
+        },
+        {
+            "title": "reuters.com",
+            "url": redirect_url_fail,
+        },
     ]
+
+    # Cached redirect URL resolves without another HTTP request
+    assert resolve_grounding_url(redirect_url_1) == resolved_article
+    assert mock_http_client.get.call_count == 3
+
+    # Domain extraction strips www. on resolved URLs and falls back to title on unresolved proxy URLs
+    assert extract_source_domain(resolved_article, "visitgreece.gr") == "visitgreece.gr"
+    assert extract_source_domain(redirect_url_fail, "reuters.com") == "reuters.com"
+    assert extract_source_domain(redirect_url_fail, "") == "vertexaisearch.cloud.google.com"
+
+    # Runner populates Source Domains with fallback domain when redirect fails
+    class StubGeminiRunnerEngine(BaseEngine):
+        def generate(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> str:
+            return result.text
+
+        def generate_with_metadata(self, system_prompt: str, user_prompt: str, max_tokens: int = 250, temperature: float = 0.7) -> GenerationResult:
+            return result
+
+    df = Runner(StubGeminiRunnerEngine(), sentiment_method="textblob").run_cube(
+        targets=["BrandA"],
+        methodologies=["Direct"],
+        test_cases=["Recommendation"],
+        personas=["Gen Z Activist"],
+    )
+    assert df.loc[0, "Sources"] == [resolved_article, redirect_url_fail]
+    assert df.loc[0, "Source Titles"] == ["visitgreece.gr", "reuters.com"]
+    assert df.loc[0, "Source Domains"] == ["visitgreece.gr", "reuters.com"]
+
+    _REDIRECT_CACHE.clear()
 
 
 def test_web_grounded_engine_for_ollama_and_localization():

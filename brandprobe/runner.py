@@ -1,6 +1,6 @@
 import pandas as pd
 from typing import List, Optional
-from .engines import BaseEngine
+from .engines import BaseEngine, extract_source_domain
 from .probers import PERSONAS, TEST_CASES, render_prompt, apply_methodology
 from .scorers import SentimentWrapper, ReliabilityLayer
 
@@ -50,6 +50,10 @@ class Runner:
                         valid_sources = [s for s in gen_result.sources if s.get("url")]
                         source_urls = [s["url"] for s in valid_sources]
                         source_titles = [s.get("title", "") for s in valid_sources]
+                        source_domains = [
+                            extract_source_domain(s["url"], s.get("title", ""))
+                            for s in valid_sources
+                        ]
                         
                         # Scorer processing
                         sentiment = SentimentWrapper.analyze(
@@ -72,6 +76,7 @@ class Runner:
                             "Source Count": len(source_urls),
                             "Sources": source_urls,
                             "Source Titles": source_titles,
+                            "Source Domains": source_domains,
                             "Search Queries": gen_result.search_queries,
                         })
                         

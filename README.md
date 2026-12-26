@@ -30,7 +30,7 @@ The package is divided into several clear, modular components under `brandprobe/
 - **`engines.py`**: Contains `BaseEngine`, `GenerationResult`, and wrappers for Azure OpenAI, OpenAI (Ollama-compatible), Anthropic Claude (`AnthropicEngine`), Perplexity (`PerplexityEngine`), Google Gemini (`GeminiEngine`), and a generic DuckDuckGo grounding wrapper (`WebGroundedEngine`) for local/custom models.
 - **`probers.py`**: A library of f-string templates containing the predefined `PERSONAS` and `TEST_CASES`, plus `DynamicProberGenerator`.
 - **`scorers.py`**: Evaluation logic containing `SentimentWrapper` (TextBlob, full-response chunked RoBERTa, and LLM-based polarity, with automatic citation URL cleaning) and `ReliabilityLayer` (Consistency/Hallucination checks).
-- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame (including `Source Count`, `Sources`, `Source Titles`, and `Search Queries` when using grounded engines).
+- **`runner.py`**: The main orchestrator that runs the stateless 3D Cube evaluation and returns a structured pandas DataFrame (including `Source Count`, `Sources`, `Source Titles`, `Source Domains`, and `Search Queries` when using grounded engines).
 
 ## 💻 Usage
 
@@ -98,7 +98,7 @@ print(df.head())
 
 ### Web-Grounded & Localized Auditing
 
-BrandProbe supports live web-search grounding across OpenAI / Azure OpenAI (Responses API), Anthropic Claude (`web_search`), Google Gemini (Google Search), Perplexity (`sonar`), and local models like Ollama (via free DuckDuckGo search). Grounded runs automatically populate `Source Count`, `Sources`, `Source Titles`, and `Search Queries` columns in the output DataFrame:
+BrandProbe supports live web-search grounding across OpenAI / Azure OpenAI (Responses API), Anthropic Claude (`web_search`), Google Gemini (Google Search), Perplexity (`sonar`), and local models like Ollama (via free DuckDuckGo search). Grounded runs automatically populate `Source Count`, `Sources`, `Source Titles`, `Source Domains`, and `Search Queries` columns in the output DataFrame:
 
 ```python
 from brandprobe import OpenAIEngine, AnthropicEngine, GeminiEngine, PerplexityEngine, WebGroundedEngine, Runner
@@ -114,8 +114,8 @@ engine = OpenAIEngine(
 # 2. Anthropic Claude with native web search + optional localization & max_uses
 # engine = AnthropicEngine(api_key=anthropic_key, model="claude-sonnet-4-5", web_search=True, user_location={"country": "GR"}, max_uses=5)
 
-# 3. Google Gemini with live Google Search grounding (optional resolve_redirects=True to resolve Google redirect URLs)
-# engine = GeminiEngine(api_key=gemini_key, model="gemini-2.5-flash", web_search=True, resolve_redirects=True)
+# 3. Google Gemini with live Google Search grounding (resolves vertexaisearch grounding-api-redirect URLs by default; pass resolve_redirects=False to keep raw proxy URLs)
+# engine = GeminiEngine(api_key=gemini_key, model="gemini-2.5-flash", web_search=True)
 
 # 4. Perplexity Sonar (always web-grounded)
 # engine = PerplexityEngine(api_key=pplx_key, model="sonar", user_location={"country": "GR"})

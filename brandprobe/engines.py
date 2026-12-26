@@ -349,26 +349,97 @@ class PerplexityEngine(OpenAIEngine):
         return GenerationResult(text=content, sources=sources)
 
 
-def _resolve_redirect_url(url: str, timeout: float = 5.0) -> str:
+_REDIRECT_CACHE: Dict[str, str] = {}
+
+
+def extract_source_domain(url: str, title: str = "") -> str:
     """
-    Follows HTTP redirects to resolve grounding redirect URLs (such as Gemini's
-    vertexaisearch.cloud.google.com/grounding-api-redirect/... links) into their
-    final destination URL. Returns the original URL if resolution fails.
+    Extracts a clean publisher domain (without leading ``www.``) from a source URL.
+    When ``url`` is an unresolved Google grounding proxy link
+    (``vertexaisearch.cloud.google.com/grounding-api-redirect/...``), falls back to
+    ``title`` (which Gemini populates with the publisher domain, e.g. ``reuters.com``).
+    """
+    from urllib.parse import urlparse
+
+    if url and "grounding-api-redirect" not in url:
+        host = urlparse(url).netloc.strip().lower()
+        if host.startswith("www."):
+            host = host[4:]
+        if host:
+            return host
+
+    cleaned_title = (title or "").strip()
+    if cleaned_title:
+        if "://" in cleaned_title:
+            title_host = urlparse(cleaned_title).netloc.strip().lower()
+        else:
+            title_host = cleaned_title.split("/")[0].strip().lower()
+        if title_host.startswith("www."):
+            title_host = title_host[4:]
+        if title_host:
+            return title_host
+
+    if url:
+        host = urlparse(url).netloc.strip().lower()
+        return host[4:] if host.startswith("www.") else host
+    return ""
+
+
+def resolve_grounding_url(
+    url: str,
+    timeout: float = 5.0,
+    client: Optional[Any] = None,
+) -> str:
+    """
+    Resolves Google Search grounding proxy URLs
+    (``vertexaisearch.cloud.google.com/grounding-api-redirect/...``) by sending a
+    non-following ``GET`` request (``follow_redirects=False``) and reading the
+    ``Location`` header, without connecting to or downloading the destination page.
+    Returns the original URL if resolution fails or times out.
     """
     if not url or "grounding-api-redirect" not in url:
         return url
 
+    cached = _REDIRECT_CACHE.get(url)
+    if cached is not None:
+        return cached
+
     try:
         import httpx
+        from urllib.parse import urljoin
 
-        with httpx.Client(follow_redirects=True, timeout=timeout) as http_client:
-            resp = http_client.head(url)
-            if resp.status_code == 405:
-                with http_client.stream("GET", url) as get_resp:
-                    return str(get_resp.url)
-            return str(resp.url)
+        def _resolve_hops(http_client: Any) -> str:
+            current = url
+            for _ in range(3):
+                if "grounding-api-redirect" not in current:
+                    break
+                resp = http_client.get(current)
+                location = resp.headers.get("location")
+                if not location:
+                    break
+                current = urljoin(current, location)
+            return current
+
+        if client is not None:
+            resolved = _resolve_hops(client)
+        else:
+            with httpx.Client(follow_redirects=False, timeout=timeout) as http_client:
+                resolved = _resolve_hops(http_client)
+
+        if resolved and "grounding-api-redirect" not in resolved:
+            _REDIRECT_CACHE[url] = resolved
+        return resolved or url
     except Exception:
         return url
+
+
+def _resolve_redirect_url(
+    url: str,
+    timeout: float = 5.0,
+    client: Optional[Any] = None,
+) -> str:
+    """Internal alias for ``resolve_grounding_url``."""
+    return resolve_grounding_url(url, timeout=timeout, client=client)
 
 
 class GeminiEngine(BaseEngine):
@@ -379,7 +450,7 @@ class GeminiEngine(BaseEngine):
         api_key: Optional[str] = None,
         model: str = "gemini-2.5-flash",
         web_search: bool = False,
-        resolve_redirects: bool = False,
+        resolve_redirects: bool = True,
         redirect_timeout: float = 5.0,
     ):
         try:
@@ -434,16 +505,35 @@ class GeminiEngine(BaseEngine):
                         seen_queries.add(q)
                         search_queries.append(q)
 
-                for chunk in _get_field(gm, "grounding_chunks", None) or []:
-                    web = _get_field(chunk, "web", None)
-                    if web is not None:
-                        url = _get_field(web, "uri", "") or _get_field(web, "url", "")
-                        title = _get_field(web, "title", "") or ""
-                        if url and self.resolve_redirects:
-                            url = _resolve_redirect_url(url, timeout=self.redirect_timeout)
-                        if url and url not in seen_urls:
-                            seen_urls.add(url)
-                            sources.append({"title": title, "url": url})
+                http_client: Any = None
+                try:
+                    for chunk in _get_field(gm, "grounding_chunks", None) or []:
+                        web = _get_field(chunk, "web", None)
+                        if web is not None:
+                            url = _get_field(web, "uri", "") or _get_field(web, "url", "")
+                            title = _get_field(web, "title", "") or ""
+                            if url and self.resolve_redirects and "grounding-api-redirect" in url:
+                                if http_client is None:
+                                    try:
+                                        import httpx
+
+                                        http_client = httpx.Client(
+                                            follow_redirects=False,
+                                            timeout=self.redirect_timeout,
+                                        )
+                                    except ImportError:
+                                        http_client = None
+                                url = _resolve_redirect_url(
+                                    url,
+                                    timeout=self.redirect_timeout,
+                                    client=http_client,
+                                )
+                            if url and url not in seen_urls:
+                                seen_urls.add(url)
+                                sources.append({"title": title, "url": url})
+                finally:
+                    if http_client is not None:
+                        http_client.close()
 
         return GenerationResult(text=text, sources=sources, search_queries=search_queries)
 
