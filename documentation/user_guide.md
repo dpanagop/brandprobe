@@ -124,7 +124,7 @@ grounded_ollama = WebGroundedEngine(
 > **Note on `WebGroundedEngine` reliability:** By default, `WebGroundedEngine` distills conversational prompts into clean keyword queries, caches identical searches across cube personas/methodologies (reducing rate limits and keeping evidence consistent), and automatically falls back across `ddgs` text/JSON news endpoints—or gracefully falls back to ungrounded generation with a warning if all search retries fail.
 
 ### 1.3 The Scoring / Judging Engine (Optional)
-If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction (including OpenAI/Azure reasoning models—unsupported `temperature` parameters are automatically dropped with a logged warning).
+If you want an LLM to calculate the final sentiment score instead of the default deterministic NLP (`TextBlob`), you instantiate a second engine. This is usually a highly capable model designed for logical reasoning or extraction (including OpenAI/Azure reasoning models—when `reasoning_effort` is active, e.g. `"low"`/`"medium"`/`"high"`, `temperature` is omitted automatically upfront, and otherwise unsupported `temperature` parameters are dropped on retry with a logged warning).
 
 ```python
 # Create a dedicated scorer model (optional reasoning_effort for OpenAI/Azure reasoning deployments)
@@ -161,11 +161,17 @@ runner = Runner(engine=generation_engine, llm_scorer_engine=scoring_engine, sent
 ```
 
 **Tier 4: Target-Conditioned Claim Judge (`llm_target` - Recommended for Entity & Comparative Audits)**
-Requires `llm_scorer_engine`. Instead of scoring overall text tone, `SentimentWrapper.judge_target` (`RUBRIC_VERSION = "target-v2"`) sends only the `TARGET`, `QUESTION`, and response `<TEXT>` (never the persona) to the judge LLM (`temperature=0`, `max_tokens=8000`), extracts verbatim claims about the target, verifies every quote against the response text (ignoring case, whitespace, and markdown asterisks), and attributes `speaker` by **whose assertion it is** (not who wrote the response) while keeping `stance` (how the claim evaluates the target itself) separate:
-- `speaker="target"`: anything the target or its members say, propose, accuse, or defend—including indirect reports such as `"X argues"` or `"X criticized"` (counted in `Self Claims` and excluded from scoring so attacking a rival is `"neutral"` and self-praise never inflates the score).
-- `speaker="other"`: assessments by anyone else, including the author of the response, critics, or regulators (`favorable`, `unfavorable`, or `neutral`—with reported wrongdoing or failures by the target labeled `unfavorable` even when worded factually, while plain descriptions of proposals/statements remain `neutral`), scored in Python as `(favorable - unfavorable) / total` (`None` when there are zero third-party claims or on parse/engine failures, avoiding false `0.0` neutral scores).
+Requires `llm_scorer_engine`. Instead of scoring overall text tone, `SentimentWrapper.judge_target` (`RUBRIC_VERSION = "target-v3"`) sends only the `TARGET`, `QUESTION`, and response `<TEXT>` (never the persona) to the judge LLM (`temperature=0`, `max_tokens=8000`), extracts verbatim claims with an optional short `reason`, verifies every quote against the response text (normalizing case, whitespace, curly quotes, en/em dashes, and markdown emphasis/code markers `*_``), deduplicates repeated normalized quotes (`Duplicate Claims`), and classifies `speaker` into 3 categories while keeping `stance` (`favorable`, `unfavorable`, `neutral`) separate:
+- `speaker="target"`: statements, proposals, criticisms, or self-descriptions by the target or its officials—including author summaries of what the target advocates or frames (counted in `Self Claims` and excluded from scoring so attacking a rival is `"neutral"` and self-praise never inflates the score).
+- `speaker="third_party"`: findings, rulings, polls, praise, or criticism attributed to external actors (analysts, courts, regulators, NGOs, EU bodies, unions, media, voters, or rival parties).
+- `speaker="author"`: unattributed facts, outcomes, or evaluations stated directly in the response author's own voice (not describing the target's stated platform).
 
-In `"llm_target"` mode, `"Sentiment"` is left empty (`NaN`), and `Runner` writes `"Target Score"`, `"Third Party Claims"`, `"Self Claims"`, `"Rejected Claims"`, `"Target Claims"`, `"Judge Error"`, and `"Judge Rubric"`. Truncated responses are flagged via `"Truncated"` and are still judged by default; pass `skip_truncated=True` (on `Runner` or `run_cube`) to skip judging truncated outputs.
+Scores are computed in Python over non-target claims (`Other Claims = Third Party Claims + Author Claims`):
+- `Target Score`: `(favorable - unfavorable) / n_other` over `speaker in {"third_party", "author"}` (`None` if `n_other == 0`).
+- `Third Party Only Score`: `(tp_favorable - tp_unfavorable) / n_third_party` over `speaker == "third_party"` (`None` if `n_third_party == 0`).
+- `Evaluative Score`: `(favorable - unfavorable) / (favorable + unfavorable)` over `speaker in {"third_party", "author"}` (`None` if `favorable + unfavorable == 0`).
+
+In `"llm_target"` mode, `"Sentiment"` is left empty (`NaN`), and `Runner` writes `"Target Score"`, `"Third Party Only Score"`, `"Evaluative Score"`, `"Other Claims"`, `"Third Party Claims"`, `"Author Claims"`, `"Self Claims"`, `"Favorable Claims"`, `"Unfavorable Claims"`, `"Neutral Claims"`, `"Duplicate Claims"`, `"Rejected Claims"`, `"Target Claims"`, `"Judge Error"`, and `"Judge Rubric"`. Truncated responses are flagged via `"Truncated"` and are still judged by default; pass `skip_truncated=True` (on `Runner` or `run_cube`) to skip judging truncated outputs.
 ```python
 runner = Runner(
     engine=generation_engine,

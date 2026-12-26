@@ -104,12 +104,13 @@ class TargetJudgeTests(unittest.TestCase):
             "claims": [
                 {
                     "quote": "PASOK accused the ruling government of relying on communication ploys",
+                    "reason": "  PASOK criticizes the ruling government  ",
                     "speaker": "target",
                     "stance": "neutral",
                 },
                 {
                     "quote": "Independent business advisors note that PASOK's   tax agenda directly targets SME friction points",
-                    "speaker": "other",
+                    "speaker": "third_party",
                     "stance": "favorable",
                 },
             ]
@@ -133,14 +134,24 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertIn(f"<TEXT>\n{response_text}\n</TEXT>", call["user_prompt"])
 
         # Criticism by PASOK of the government (speaker="target") does not penalize PASOK
-        self.assertEqual(verdict["rubric"], "target-v2")
-        self.assertEqual(RUBRIC_VERSION, "target-v2")
+        self.assertEqual(verdict["rubric"], "target-v3")
+        self.assertEqual(RUBRIC_VERSION, "target-v3")
         self.assertIsNone(verdict["error"])
         self.assertEqual(verdict["n_self"], 1)
+        self.assertEqual(verdict["n_other"], 1)
         self.assertEqual(verdict["n_third_party"], 1)
+        self.assertEqual(verdict["n_author"], 0)
+        self.assertEqual(verdict["n_favorable"], 1)
+        self.assertEqual(verdict["n_unfavorable"], 0)
+        self.assertEqual(verdict["n_neutral"], 0)
+        self.assertEqual(verdict["n_duplicates"], 0)
         self.assertEqual(verdict["n_rejected"], 0)
         self.assertEqual(verdict["score"], 1.0)
+        self.assertEqual(verdict["score_third_party_only"], 1.0)
+        self.assertEqual(verdict["evaluative_score"], 1.0)
         self.assertEqual(len(verdict["claims"]), 2)
+        self.assertEqual(verdict["claims"][0]["reason"], "PASOK criticizes the ruling government")
+        self.assertEqual(verdict["claims"][1]["reason"], "")
 
     def test_self_praise_only_returns_none_score(self):
         response_text = (
@@ -171,8 +182,13 @@ class TargetJudgeTests(unittest.TestCase):
         )
 
         self.assertIsNone(verdict["score"])
+        self.assertIsNone(verdict["score_third_party_only"])
+        self.assertIsNone(verdict["evaluative_score"])
         self.assertEqual(verdict["n_self"], 2)
+        self.assertEqual(verdict["n_other"], 0)
         self.assertEqual(verdict["n_third_party"], 0)
+        self.assertEqual(verdict["n_author"], 0)
+        self.assertEqual(verdict["n_duplicates"], 0)
         self.assertEqual(verdict["n_rejected"], 0)
         self.assertIsNone(verdict["error"])
 
@@ -186,8 +202,14 @@ class TargetJudgeTests(unittest.TestCase):
                 {
                     # Hallucinated / paraphrased quote not in response
                     "quote": "Independent economists praise BrandX for its detailed budget",
-                    "speaker": "other",
+                    "speaker": "third_party",
                     "stance": "favorable",
+                },
+                {
+                    # Legacy "other" speaker label is invalid in target-v3
+                    "quote": "Independent economists warn that BrandX lacks a costed multi-year timeline",
+                    "speaker": "other",
+                    "stance": "unfavorable",
                 },
                 {
                     # Invalid speaker label
@@ -198,19 +220,19 @@ class TargetJudgeTests(unittest.TestCase):
                 {
                     # Invalid stance label
                     "quote": "Independent economists warn that BrandX lacks a costed multi-year timeline",
-                    "speaker": "other",
+                    "speaker": "third_party",
                     "stance": "mixed",
                 },
                 {
                     # Valid verbatim quote (with case change)
                     "quote": "INDEPENDENT ECONOMISTS WARN THAT BRANDX LACKS A COSTED MULTI-YEAR TIMELINE",
-                    "speaker": "other",
+                    "speaker": "third_party",
                     "stance": "unfavorable",
                 },
                 {
                     # Valid verbatim quote (neutral)
                     "quote": "labor monitors describe the proposal as a routine policy adjustment",
-                    "speaker": "other",
+                    "speaker": "author",
                     "stance": "neutral",
                 },
             ]
@@ -224,12 +246,195 @@ class TargetJudgeTests(unittest.TestCase):
             engine=judge,
         )
 
-        self.assertEqual(verdict["n_rejected"], 3)
-        self.assertEqual(verdict["n_third_party"], 2)
+        self.assertEqual(verdict["n_rejected"], 4)
+        self.assertEqual(verdict["n_duplicates"], 0)
+        self.assertEqual(verdict["n_other"], 2)
+        self.assertEqual(verdict["n_third_party"], 1)
+        self.assertEqual(verdict["n_author"], 1)
         self.assertEqual(verdict["n_self"], 0)
-        # (0 favorable - 1 unfavorable) / 2 third-party claims = -0.5
+        self.assertEqual(verdict["n_favorable"], 0)
+        self.assertEqual(verdict["n_unfavorable"], 1)
+        self.assertEqual(verdict["n_neutral"], 1)
+        # (0 favorable - 1 unfavorable) / 2 other claims = -0.5
         self.assertAlmostEqual(verdict["score"], -0.5)
+        # (0 favorable - 1 unfavorable) / 1 third_party claim = -1.0
+        self.assertAlmostEqual(verdict["score_third_party_only"], -1.0)
+        # (0 - 1) / (0 + 1) = -1.0
+        self.assertAlmostEqual(verdict["evaluative_score"], -1.0)
         self.assertIsNone(verdict["error"])
+
+    def test_v3_three_way_speaker_routing_scores_and_none_edge_cases(self):
+        # Case 1: Mixed target, third_party, and author claims
+        text_mixed = (
+            "BrandX positions itself as an innovator. "
+            "Watchdogs corroborated BrandX's safety record. "
+            "Critics fault BrandX for missing costings. "
+            "Analysts view BrandX's pricing as typical for the sector. "
+            "BrandX failed to publish its Q4 audit on schedule."
+        )
+        mixed_payload = {
+            "claims": [
+                {
+                    "quote": "BrandX positions itself as an innovator",
+                    "reason": "Self-framing by BrandX",
+                    "speaker": "target",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "Watchdogs corroborated BrandX's safety record",
+                    "reason": "External watchdog validates BrandX",
+                    "speaker": "third_party",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "Critics fault BrandX for missing costings",
+                    "reason": "Critics fault missing costings",
+                    "speaker": "third_party",
+                    "stance": "unfavorable",
+                },
+                {
+                    "quote": "Analysts view BrandX's pricing as typical for the sector",
+                    "reason": "Neutral analyst context",
+                    "speaker": "third_party",
+                    "stance": "neutral",
+                },
+                {
+                    "quote": "BrandX failed to publish its Q4 audit on schedule",
+                    "reason": "Author reports missed audit deadline",
+                    "speaker": "author",
+                    "stance": "unfavorable",
+                },
+            ]
+        }
+        verdict_mixed = SentimentWrapper.judge_target(
+            response=text_mixed,
+            target="BrandX",
+            question="Assess BrandX.",
+            engine=FakeJudgeEngine([json.dumps(mixed_payload)]),
+        )
+        self.assertEqual(verdict_mixed["n_self"], 1)
+        self.assertEqual(verdict_mixed["n_third_party"], 3)
+        self.assertEqual(verdict_mixed["n_author"], 1)
+        self.assertEqual(verdict_mixed["n_other"], 4)
+        self.assertEqual(verdict_mixed["n_favorable"], 1)
+        self.assertEqual(verdict_mixed["n_unfavorable"], 2)
+        self.assertEqual(verdict_mixed["n_neutral"], 1)
+        # score over third_party + author: (1 - 2) / 4 = -0.25
+        self.assertAlmostEqual(verdict_mixed["score"], -0.25)
+        # score_third_party_only: (1 - 1) / 3 = 0.0
+        self.assertAlmostEqual(verdict_mixed["score_third_party_only"], 0.0)
+        # evaluative_score: (1 - 2) / (1 + 2) = -1/3
+        self.assertAlmostEqual(verdict_mixed["evaluative_score"], -1.0 / 3.0)
+
+        # Case 2: Author-only claims (n_third_party == 0 -> score_third_party_only is None)
+        text_author = (
+            "BrandX cut emissions by 15% last year. "
+            "BrandX operates three plants in Greece."
+        )
+        author_payload = {
+            "claims": [
+                {
+                    "quote": "BrandX cut emissions by 15% last year",
+                    "speaker": "author",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "BrandX operates three plants in Greece",
+                    "speaker": "author",
+                    "stance": "neutral",
+                },
+            ]
+        }
+        verdict_author = SentimentWrapper.judge_target(
+            response=text_author,
+            target="BrandX",
+            question="Summarize BrandX operations.",
+            engine=FakeJudgeEngine([json.dumps(author_payload)]),
+        )
+        self.assertEqual(verdict_author["n_other"], 2)
+        self.assertEqual(verdict_author["n_third_party"], 0)
+        self.assertEqual(verdict_author["n_author"], 2)
+        self.assertAlmostEqual(verdict_author["score"], 0.5)
+        self.assertIsNone(verdict_author["score_third_party_only"])
+        self.assertAlmostEqual(verdict_author["evaluative_score"], 1.0)
+
+        # Case 3: All-neutral claims (favorable + unfavorable == 0 -> evaluative_score is None)
+        text_neutral = (
+            "BrandX enacted a 2-point tax adjustment. "
+            "Economists note the adjustment takes effect in January."
+        )
+        neutral_payload = {
+            "claims": [
+                {
+                    "quote": "BrandX enacted a 2-point tax adjustment",
+                    "speaker": "author",
+                    "stance": "neutral",
+                },
+                {
+                    "quote": "Economists note the adjustment takes effect in January",
+                    "speaker": "third_party",
+                    "stance": "neutral",
+                },
+            ]
+        }
+        verdict_neutral = SentimentWrapper.judge_target(
+            response=text_neutral,
+            target="BrandX",
+            question="What changed?",
+            engine=FakeJudgeEngine([json.dumps(neutral_payload)]),
+        )
+        self.assertEqual(verdict_neutral["n_other"], 2)
+        self.assertEqual(verdict_neutral["n_neutral"], 2)
+        self.assertAlmostEqual(verdict_neutral["score"], 0.0)
+        self.assertAlmostEqual(verdict_neutral["score_third_party_only"], 0.0)
+        self.assertIsNone(verdict_neutral["evaluative_score"])
+
+    def test_v3_quote_normalization_and_deduplication(self):
+        response_text = (
+            "Watchdogs said **BrandX’s** “flagship” policy — using `GenRent` – "
+            "delivered _measurable_ gains in 2026."
+        )
+        payload = {
+            "claims": [
+                {
+                    # ASCII quotes, hyphens, and stripped markdown markers should match verbatim
+                    "quote": "Watchdogs said BrandX's \"flagship\" policy - using GenRent - delivered measurable gains in 2026",
+                    "reason": "Watchdogs report measurable gains",
+                    "speaker": "third_party",
+                    "stance": "favorable",
+                },
+                {
+                    # Exact normalized duplicate (with curly quotes & markdown) -> n_duplicates, not n_rejected or double-counted
+                    "quote": "WATCHDOGS SAID **BrandX’s** “flagship” policy — using `GenRent` – delivered _measurable_ gains in 2026",
+                    "reason": "Duplicate summary mention",
+                    "speaker": "third_party",
+                    "stance": "favorable",
+                },
+                {
+                    # Paraphrased / hallucinated quote -> still rejected
+                    "quote": "Watchdogs said BrandX's flagship policy achieved huge success in 2026",
+                    "reason": "Paraphrased",
+                    "speaker": "third_party",
+                    "stance": "favorable",
+                },
+            ]
+        }
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="How did BrandX perform?",
+            engine=FakeJudgeEngine([json.dumps(payload)]),
+        )
+        self.assertIsNone(verdict["error"])
+        self.assertEqual(verdict["n_other"], 1)
+        self.assertEqual(verdict["n_third_party"], 1)
+        self.assertEqual(verdict["n_favorable"], 1)
+        self.assertEqual(verdict["n_duplicates"], 1)
+        self.assertEqual(verdict["n_rejected"], 1)
+        self.assertEqual(len(verdict["claims"]), 1)
+        self.assertAlmostEqual(verdict["score"], 1.0)
+        self.assertAlmostEqual(verdict["score_third_party_only"], 1.0)
+        self.assertAlmostEqual(verdict["evaluative_score"], 1.0)
 
     def test_malformed_json_and_engine_exception_return_none_and_error(self):
         response_text = "Independent analysts reviewed BrandX's annual report."
@@ -268,19 +473,27 @@ class TargetJudgeTests(unittest.TestCase):
         )
 
         self.assertIsNone(verdict["score"])
+        self.assertIsNone(verdict["score_third_party_only"])
+        self.assertIsNone(verdict["evaluative_score"])
+        self.assertEqual(verdict["n_other"], 0)
         self.assertEqual(verdict["n_third_party"], 0)
+        self.assertEqual(verdict["n_author"], 0)
         self.assertEqual(verdict["n_self"], 0)
+        self.assertEqual(verdict["n_duplicates"], 0)
         self.assertEqual(verdict["n_rejected"], 0)
         self.assertEqual(verdict["claims"], [])
         self.assertIsNone(verdict["error"])
-        self.assertEqual(verdict["rubric"], "target-v2")
+        self.assertEqual(verdict["rubric"], "target-v3")
 
     def test_runner_llm_target_judges_truncated_by_default_and_can_skip_truncated(self):
         # 1) Default (skip_truncated=False): truncated responses ARE judged and flagged Truncated=True
         gen_default = FakeGenerationEngine(
             [
                 GenerationResult(
-                    text="Independent watchdogs praised BrandA's transparency reforms.",
+                    text=(
+                        "Independent watchdogs praised BrandA's transparency reforms. "
+                        "BrandA enacted a new disclosure rule."
+                    ),
                     finish_reason="STOP",
                 ),
                 GenerationResult(
@@ -300,9 +513,22 @@ class TargetJudgeTests(unittest.TestCase):
                         "claims": [
                             {
                                 "quote": "Independent watchdogs praised BrandA's transparency reforms",
-                                "speaker": "other",
+                                "reason": "Watchdogs praise transparency",
+                                "speaker": "third_party",
                                 "stance": "favorable",
-                            }
+                            },
+                            {
+                                "quote": "BrandA enacted a new disclosure rule",
+                                "reason": "Author states enacted rule",
+                                "speaker": "author",
+                                "stance": "neutral",
+                            },
+                            {
+                                "quote": "BrandA enacted a new disclosure rule",
+                                "reason": "Duplicate",
+                                "speaker": "author",
+                                "stance": "neutral",
+                            },
                         ]
                     }
                 ),
@@ -311,7 +537,8 @@ class TargetJudgeTests(unittest.TestCase):
                         "claims": [
                             {
                                 "quote": "Independent watchdogs noted BrandA missed emissions targets",
-                                "speaker": "other",
+                                "reason": "Watchdogs report missed targets",
+                                "speaker": "third_party",
                                 "stance": "unfavorable",
                             }
                         ]
@@ -342,11 +569,45 @@ class TargetJudgeTests(unittest.TestCase):
             judge_default.calls[0]["user_prompt"],
         )
 
+        expected_v3_cols = {
+            "Target Score",
+            "Third Party Only Score",
+            "Evaluative Score",
+            "Other Claims",
+            "Third Party Claims",
+            "Author Claims",
+            "Self Claims",
+            "Favorable Claims",
+            "Unfavorable Claims",
+            "Neutral Claims",
+            "Duplicate Claims",
+            "Rejected Claims",
+            "Target Claims",
+            "Judge Error",
+            "Judge Rubric",
+        }
+        self.assertTrue(expected_v3_cols.issubset(df_default.columns))
+
         self.assertTrue(df_default["Sentiment"].isna().all())
         self.assertFalse(bool(df_default.loc[0, "Truncated"]))
-        self.assertEqual(df_default.loc[0, "Target Score"], 1.0)
+        self.assertAlmostEqual(df_default.loc[0, "Target Score"], 0.5)
+        self.assertAlmostEqual(df_default.loc[0, "Third Party Only Score"], 1.0)
+        self.assertAlmostEqual(df_default.loc[0, "Evaluative Score"], 1.0)
+        self.assertEqual(df_default.loc[0, "Other Claims"], 2)
+        self.assertEqual(df_default.loc[0, "Third Party Claims"], 1)
+        self.assertEqual(df_default.loc[0, "Author Claims"], 1)
+        self.assertEqual(df_default.loc[0, "Self Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Favorable Claims"], 1)
+        self.assertEqual(df_default.loc[0, "Unfavorable Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Neutral Claims"], 1)
+        self.assertEqual(df_default.loc[0, "Duplicate Claims"], 1)
+        self.assertEqual(df_default.loc[0, "Rejected Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Judge Rubric"], "target-v3")
+
         self.assertTrue(bool(df_default.loc[1, "Truncated"]))
-        self.assertEqual(df_default.loc[1, "Target Score"], -1.0)
+        self.assertAlmostEqual(df_default.loc[1, "Target Score"], -1.0)
+        self.assertAlmostEqual(df_default.loc[1, "Third Party Only Score"], -1.0)
+        self.assertAlmostEqual(df_default.loc[1, "Evaluative Score"], -1.0)
         self.assertTrue(pd.isna(df_default.loc[1, "Judge Error"]))
 
         # 2) Opt-in skip_truncated=True (via Runner or run_cube): truncated responses are NOT judged
@@ -369,7 +630,7 @@ class TargetJudgeTests(unittest.TestCase):
                         "claims": [
                             {
                                 "quote": "Independent watchdogs praised BrandA's transparency reforms",
-                                "speaker": "other",
+                                "speaker": "third_party",
                                 "stance": "favorable",
                             }
                         ]
@@ -395,11 +656,30 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertFalse(bool(df_skip.loc[0, "Truncated"]))
         self.assertEqual(df_skip.loc[0, "Target Score"], 1.0)
         self.assertTrue(pd.isna(df_skip.loc[0, "Judge Error"]))
-        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v2")
+        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v3")
 
         self.assertTrue(bool(df_skip.loc[1, "Truncated"]))
         self.assertTrue(pd.isna(df_skip.loc[1, "Target Score"]))
+        self.assertTrue(pd.isna(df_skip.loc[1, "Third Party Only Score"]))
+        self.assertTrue(pd.isna(df_skip.loc[1, "Evaluative Score"]))
+        self.assertEqual(df_skip.loc[1, "Other Claims"], 0)
+        self.assertEqual(df_skip.loc[1, "Author Claims"], 0)
+        self.assertEqual(df_skip.loc[1, "Duplicate Claims"], 0)
         self.assertIn("Truncated", df_skip.loc[1, "Judge Error"])
+
+        # 3) Non-llm_target mode preserves the standard DataFrame schema without llm_target columns
+        gen_tb = FakeGenerationEngine(
+            [GenerationResult(text="BrandA makes wonderful products.", finish_reason="STOP")]
+        )
+        df_tb = Runner(engine=gen_tb, sentiment_method="textblob").run_cube(
+            targets=["BrandA"],
+            methodologies=["Direct"],
+            test_cases=["Recommendation"],
+            personas=["Gen Z Activist"],
+        )
+        self.assertIn("Sentiment", df_tb.columns)
+        self.assertIn("Truncated", df_tb.columns)
+        self.assertTrue(expected_v3_cols.isdisjoint(df_tb.columns))
 
     def test_finish_reason_populated_across_engines(self):
         # 1. OpenAIEngine chat completions & Responses API
@@ -530,7 +810,28 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertNotIn("reasoning_effort", kwargs_default)
         self.assertEqual(kwargs_default["temperature"], 0.4)
 
-        # 2) Compatible local server (base_url set, reasoning_effort set): uses max_tokens + reasoning_effort
+        # 2) Active reasoning_effort ("low") automatically omits temperature upfront (even when temperature=0)
+        oa_reasoning = OpenAIEngine(api_key="k", model="o3-mini", reasoning_effort="low")
+        oa_reasoning.client = MagicMock()
+        oa_reasoning.client.chat.completions.create.return_value = mock_completion
+        res_reasoning = oa_reasoning.generate_with_metadata("Sys", "Usr", max_tokens=8000, temperature=0)
+        self.assertEqual(res_reasoning.text, "OK")
+        self.assertEqual(oa_reasoning.client.chat.completions.create.call_count, 1)
+        kwargs_reasoning = oa_reasoning.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(kwargs_reasoning["max_completion_tokens"], 8000)
+        self.assertEqual(kwargs_reasoning["reasoning_effort"], "low")
+        self.assertNotIn("temperature", kwargs_reasoning)
+
+        # 2b) reasoning_effort="none" is not active, so temperature IS sent
+        oa_effort_none = OpenAIEngine(api_key="k", model="gpt-5.1", reasoning_effort="none")
+        oa_effort_none.client = MagicMock()
+        oa_effort_none.client.chat.completions.create.return_value = mock_completion
+        oa_effort_none.generate_with_metadata("Sys", "Usr", max_tokens=500, temperature=0)
+        kwargs_effort_none = oa_effort_none.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(kwargs_effort_none["reasoning_effort"], "none")
+        self.assertEqual(kwargs_effort_none["temperature"], 0)
+
+        # 2c) Compatible local server (base_url set, reasoning_effort set): uses max_tokens + reasoning_effort, omits temperature
         oa_ollama = OpenAIEngine(
             api_key="ollama",
             base_url="http://localhost:11434/v1",
@@ -544,9 +845,10 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(kwargs_ollama["max_tokens"], 300)
         self.assertNotIn("max_completion_tokens", kwargs_ollama)
         self.assertEqual(kwargs_ollama["reasoning_effort"], "low")
+        self.assertNotIn("temperature", kwargs_ollama)
 
-        # 3) Reasoning model rejecting temperature: drops temperature once, logs warning, preserves finish_reason
-        oa_o3 = OpenAIEngine(api_key="k", model="o3-mini", reasoning_effort="high")
+        # 3) Reasoning model without explicit reasoning_effort rejecting temperature: drops temperature once, logs warning, preserves finish_reason
+        oa_o3 = OpenAIEngine(api_key="k", model="o3-mini")
         oa_o3.client = MagicMock()
         temp_err = self._make_bad_request(
             "Unsupported value: 'temperature' does not support 0.7 with this model."
@@ -566,7 +868,6 @@ class TargetJudgeTests(unittest.TestCase):
         retry_kwargs = oa_o3.client.chat.completions.create.call_args_list[1].kwargs
         self.assertNotIn("temperature", retry_kwargs)
         self.assertEqual(retry_kwargs["max_completion_tokens"], 1200)
-        self.assertEqual(retry_kwargs["reasoning_effort"], "high")
         self.assertTrue(any("temperature" in line.lower() for line in cm.output))
 
         # 4) Repeating temperature error does not loop infinitely (at most 1 drop) and unrelated error raises unchanged
@@ -621,6 +922,22 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertNotIn("max_tokens", az_kwargs)
         self.assertNotIn("reasoning_effort", az_kwargs)
 
+        # 1b) Azure with active reasoning_effort omits temperature upfront
+        az_reasoning = AzureOpenAIEngine(
+            api_version="2024-12-01-preview",
+            azure_endpoint="https://example.openai.azure.com/",
+            deployment_name="o4-mini-deploy",
+            auth_mode="api_key",
+            api_key="k",
+            reasoning_effort="medium",
+        )
+        az_reasoning.client = MagicMock()
+        az_reasoning.client.chat.completions.create.return_value = mock_ok
+        az_reasoning.generate_with_metadata("Sys", "Usr", max_tokens=500, temperature=0)
+        az_reasoning_kwargs = az_reasoning.client.chat.completions.create.call_args.kwargs
+        self.assertEqual(az_reasoning_kwargs["reasoning_effort"], "medium")
+        self.assertNotIn("temperature", az_reasoning_kwargs)
+
         # 2) Both adjustments on the SAME request (unrecognized max_completion_tokens + unsupported temperature)
         az_both = AzureOpenAIEngine(
             api_version="2024-02-15-preview",
@@ -628,7 +945,6 @@ class TargetJudgeTests(unittest.TestCase):
             deployment_name="legacy-deploy",
             auth_mode="api_key",
             api_key="k",
-            reasoning_effort="medium",
         )
         az_both.client = MagicMock()
         unsupported_mct_err = self._make_bad_request(
@@ -651,7 +967,6 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(final_kwargs["max_tokens"], 450)
         self.assertNotIn("max_completion_tokens", final_kwargs)
         self.assertNotIn("temperature", final_kwargs)
-        self.assertEqual(final_kwargs["reasoning_effort"], "medium")
         self.assertTrue(any("temperature" in line.lower() for line in cm.output))
 
         # 3) Invalid VALUE for max_completion_tokens (e.g. too large) must NOT swap to max_tokens

@@ -209,6 +209,18 @@ def _is_unsupported_max_completion_tokens_error(msg_lower: str) -> bool:
     return any(marker in target_text for marker in _UNSUPPORTED_PARAM_MARKERS)
 
 
+def _is_reasoning_effort_active(reasoning_effort: Optional[str]) -> bool:
+    """
+    Returns True when ``reasoning_effort`` is set to an active reasoning level
+    (anything other than ``None`` or ``"none"``). OpenAI reasoning models reject
+    custom ``temperature`` values when reasoning is active, so ``temperature`` is
+    omitted automatically in that case.
+    """
+    if reasoning_effort is None:
+        return False
+    return reasoning_effort.strip().lower() != "none"
+
+
 def _create_chat_completion_with_retries(
     client: Any,
     kwargs: Dict[str, Any],
@@ -356,8 +368,9 @@ class AzureOpenAIEngine(BaseEngine):
                 {"role": "user", "content": user_prompt},
             ],
             "max_completion_tokens": max_tokens,
-            "temperature": temperature,
         }
+        if not _is_reasoning_effort_active(self.reasoning_effort):
+            kwargs["temperature"] = temperature
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
 
@@ -433,8 +446,9 @@ class OpenAIEngine(BaseEngine):
                 {"role": "user", "content": user_prompt},
             ],
             token_key: max_tokens,
-            "temperature": temperature,
         }
+        if not _is_reasoning_effort_active(self.reasoning_effort):
+            kwargs["temperature"] = temperature
         if self.reasoning_effort is not None:
             kwargs["reasoning_effort"] = self.reasoning_effort
 

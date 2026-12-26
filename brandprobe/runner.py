@@ -79,8 +79,16 @@ class Runner:
                             if should_skip_truncated and is_truncated:
                                 verdict: Dict[str, Any] = {
                                     "score": None,
+                                    "score_third_party_only": None,
+                                    "evaluative_score": None,
+                                    "n_other": 0,
                                     "n_third_party": 0,
+                                    "n_author": 0,
                                     "n_self": 0,
+                                    "n_favorable": 0,
+                                    "n_unfavorable": 0,
+                                    "n_neutral": 0,
+                                    "n_duplicates": 0,
                                     "n_rejected": 0,
                                     "claims": [],
                                     "error": f"Truncated response (finish_reason={gen_result.finish_reason})",
@@ -125,8 +133,16 @@ class Runner:
                         if self.sentiment_method == "llm_target":
                             row.update({
                                 "Target Score": verdict["score"],
+                                "Third Party Only Score": verdict["score_third_party_only"],
+                                "Evaluative Score": verdict["evaluative_score"],
+                                "Other Claims": verdict["n_other"],
                                 "Third Party Claims": verdict["n_third_party"],
+                                "Author Claims": verdict["n_author"],
                                 "Self Claims": verdict["n_self"],
+                                "Favorable Claims": verdict["n_favorable"],
+                                "Unfavorable Claims": verdict["n_unfavorable"],
+                                "Neutral Claims": verdict["n_neutral"],
+                                "Duplicate Claims": verdict["n_duplicates"],
                                 "Rejected Claims": verdict["n_rejected"],
                                 "Target Claims": verdict["claims"],
                                 "Judge Error": verdict["error"],
