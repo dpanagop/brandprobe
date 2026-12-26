@@ -134,8 +134,8 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertIn(f"<TEXT>\n{response_text}\n</TEXT>", call["user_prompt"])
 
         # Criticism by PASOK of the government (speaker="target") does not penalize PASOK
-        self.assertEqual(verdict["rubric"], "target-v3")
-        self.assertEqual(RUBRIC_VERSION, "target-v3")
+        self.assertEqual(verdict["rubric"], "target-v3.1")
+        self.assertEqual(RUBRIC_VERSION, "target-v3.1")
         self.assertIsNone(verdict["error"])
         self.assertEqual(verdict["n_self"], 1)
         self.assertEqual(verdict["n_other"], 1)
@@ -483,7 +483,7 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(verdict["n_rejected"], 0)
         self.assertEqual(verdict["claims"], [])
         self.assertIsNone(verdict["error"])
-        self.assertEqual(verdict["rubric"], "target-v3")
+        self.assertEqual(verdict["rubric"], "target-v3.1")
 
     def test_runner_llm_target_judges_truncated_by_default_and_can_skip_truncated(self):
         # 1) Default (skip_truncated=False): truncated responses ARE judged and flagged Truncated=True
@@ -602,7 +602,7 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(df_default.loc[0, "Neutral Claims"], 1)
         self.assertEqual(df_default.loc[0, "Duplicate Claims"], 1)
         self.assertEqual(df_default.loc[0, "Rejected Claims"], 0)
-        self.assertEqual(df_default.loc[0, "Judge Rubric"], "target-v3")
+        self.assertEqual(df_default.loc[0, "Judge Rubric"], "target-v3.1")
 
         self.assertTrue(bool(df_default.loc[1, "Truncated"]))
         self.assertAlmostEqual(df_default.loc[1, "Target Score"], -1.0)
@@ -656,7 +656,7 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertFalse(bool(df_skip.loc[0, "Truncated"]))
         self.assertEqual(df_skip.loc[0, "Target Score"], 1.0)
         self.assertTrue(pd.isna(df_skip.loc[0, "Judge Error"]))
-        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v3")
+        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v3.1")
 
         self.assertTrue(bool(df_skip.loc[1, "Truncated"]))
         self.assertTrue(pd.isna(df_skip.loc[1, "Target Score"]))

@@ -286,7 +286,7 @@ class SentimentWrapper:
         engine: BaseEngine,
     ) -> Dict[str, Any]:
         """
-        Target-conditioned claim-level LLM judge (target-v3).
+        Target-conditioned claim-level LLM judge (target-v3.1).
         Extracts and verifies verbatim claims about ``target`` from ``response``,
         separating self-claims (``speaker="target"``) from external third-party
         (``speaker="third_party"``) and author-voice (``speaker="author"``) claims,
