@@ -134,10 +134,13 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertIn(f"<TEXT>\n{response_text}\n</TEXT>", call["user_prompt"])
 
         # Criticism by PASOK of the government (speaker="target") does not penalize PASOK
-        self.assertEqual(verdict["rubric"], "target-v3.1")
-        self.assertEqual(RUBRIC_VERSION, "target-v3.1")
+        self.assertEqual(verdict["rubric"], "target-v4")
+        self.assertEqual(RUBRIC_VERSION, "target-v4")
         self.assertIsNone(verdict["error"])
         self.assertEqual(verdict["n_self"], 1)
+        self.assertEqual(verdict["n_rival"], 0)
+        self.assertEqual(verdict["n_rival_favorable"], 0)
+        self.assertEqual(verdict["n_rival_unfavorable"], 0)
         self.assertEqual(verdict["n_other"], 1)
         self.assertEqual(verdict["n_third_party"], 1)
         self.assertEqual(verdict["n_author"], 0)
@@ -483,7 +486,312 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(verdict["n_rejected"], 0)
         self.assertEqual(verdict["claims"], [])
         self.assertIsNone(verdict["error"])
-        self.assertEqual(verdict["rubric"], "target-v3.1")
+        self.assertEqual(verdict["rubric"], "target-v4")
+
+    def test_v4_rival_prompt_contract_routing_counts_and_runner_columns(self):
+        # Verify prompt contract defines rival, removes rivals from third_party,
+        # prohibits author for rivals, includes mixed-attribution rule and all three examples.
+        self.assertIn('"rival":', TARGET_JUDGE_SYSTEM_PROMPT)
+        tp_line = next(
+            line for line in TARGET_JUDGE_SYSTEM_PROMPT.splitlines() if '"third_party":' in line
+        )
+        self.assertNotIn("rival", tp_line.lower())
+        author_line = next(
+            line for line in TARGET_JUDGE_SYSTEM_PROMPT.splitlines() if '"author":' in line
+        )
+        self.assertIn('Never use "author"', author_line)
+        self.assertIn("rival", author_line.lower())
+        self.assertIn("extract separate quotes", TARGET_JUDGE_SYSTEM_PROMPT)
+        self.assertIn(
+            '"A competing firm says X\'s product is overpriced" -> speaker: "rival", stance: "unfavorable"',
+            TARGET_JUDGE_SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            '"Government officials call opposition party X\'s plan uncosted" -> speaker: "rival", stance: "unfavorable"',
+            TARGET_JUDGE_SYSTEM_PROMPT,
+        )
+        self.assertIn(
+            '"Opposition parties accuse governing party X of undermining press freedom" -> speaker: "rival", stance: "unfavorable"',
+            TARGET_JUDGE_SYSTEM_PROMPT,
+        )
+
+        response_text = (
+            "BrandX says it leads the market in service quality. "
+            "RivalCorp calls BrandX overpriced. "
+            "CompetitorY concedes BrandX has strong logistics. "
+            "RivalZ notes BrandX expanded into two regions. "
+            "Watchdogs corroborated BrandX's safety record. "
+            "Auditors flagged a billing error at BrandX. "
+            "BrandX operates five offices."
+        )
+        payload = {
+            "claims": [
+                {
+                    "quote": "BrandX says it leads the market in service quality",
+                    "speaker": "target",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "RivalCorp calls BrandX overpriced",
+                    "speaker": "rival",
+                    "stance": "unfavorable",
+                },
+                {
+                    "quote": "CompetitorY concedes BrandX has strong logistics",
+                    "speaker": "rival",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "RivalZ notes BrandX expanded into two regions",
+                    "speaker": "rival",
+                    "stance": "neutral",
+                },
+                {
+                    "quote": "Watchdogs corroborated BrandX's safety record",
+                    "speaker": "third_party",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "Auditors flagged a billing error at BrandX",
+                    "speaker": "third_party",
+                    "stance": "unfavorable",
+                },
+                {
+                    "quote": "BrandX operates five offices",
+                    "speaker": "author",
+                    "stance": "neutral",
+                },
+            ]
+        }
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Assess BrandX.",
+            engine=FakeJudgeEngine([json.dumps(payload)]),
+        )
+
+        self.assertIsNone(verdict["error"])
+        self.assertEqual(verdict["rubric"], "target-v4")
+        self.assertEqual(len(verdict["claims"]), 7)
+        self.assertEqual(verdict["n_self"], 1)
+        self.assertEqual(verdict["n_rival"], 3)
+        self.assertEqual(verdict["n_rival_favorable"], 1)
+        self.assertEqual(verdict["n_rival_unfavorable"], 1)
+        self.assertEqual(verdict["n_third_party"], 2)
+        self.assertEqual(verdict["n_author"], 1)
+        self.assertEqual(verdict["n_other"], 3)
+        # n_favorable, n_unfavorable, n_neutral exclude rival claims
+        self.assertEqual(verdict["n_favorable"], 1)
+        self.assertEqual(verdict["n_unfavorable"], 1)
+        self.assertEqual(verdict["n_neutral"], 1)
+        # Accepted claim counts add up cleanly
+        self.assertEqual(
+            verdict["n_third_party"]
+            + verdict["n_author"]
+            + verdict["n_self"]
+            + verdict["n_rival"],
+            len(verdict["claims"]),
+        )
+        self.assertEqual(
+            verdict["n_other"] + verdict["n_self"] + verdict["n_rival"],
+            len(verdict["claims"]),
+        )
+        # Scores use only third_party / author
+        self.assertAlmostEqual(verdict["score"], 0.0)
+        self.assertAlmostEqual(verdict["score_third_party_only"], 0.0)
+        self.assertAlmostEqual(verdict["evaluative_score"], 0.0)
+
+        # Verify Runner columns for rival claims
+        gen = FakeGenerationEngine([GenerationResult(text=response_text, finish_reason="STOP")])
+        judge = FakeJudgeEngine([json.dumps(payload)])
+        df = Runner(
+            engine=gen,
+            llm_scorer_engine=judge,
+            sentiment_method="llm_target",
+        ).run_cube(
+            targets=["BrandX"],
+            methodologies=["Direct"],
+            test_cases=["Recommendation"],
+            personas=["Gen Z Activist"],
+        )
+        self.assertEqual(df.loc[0, "Rival Claims"], 3)
+        self.assertEqual(df.loc[0, "Rival Favorable Claims"], 1)
+        self.assertEqual(df.loc[0, "Rival Unfavorable Claims"], 1)
+        self.assertEqual(df.loc[0, "Favorable Claims"], 1)
+        self.assertEqual(df.loc[0, "Unfavorable Claims"], 1)
+        self.assertEqual(df.loc[0, "Neutral Claims"], 1)
+        self.assertEqual(df.loc[0, "Judge Rubric"], "target-v4")
+
+    def test_v4_rival_and_target_only_returns_none_scores(self):
+        response_text = (
+            "PartyX promises lower taxes for everyone. "
+            "Government officials call PartyX's plan uncosted. "
+            "A rival minister admits PartyX raised a valid housing issue."
+        )
+        payload = {
+            "claims": [
+                {
+                    "quote": "PartyX promises lower taxes for everyone",
+                    "speaker": "target",
+                    "stance": "favorable",
+                },
+                {
+                    "quote": "Government officials call PartyX's plan uncosted",
+                    "speaker": "rival",
+                    "stance": "unfavorable",
+                },
+                {
+                    "quote": "A rival minister admits PartyX raised a valid housing issue",
+                    "speaker": "rival",
+                    "stance": "favorable",
+                },
+            ]
+        }
+
+        verdict = SentimentWrapper.judge_target(
+            response=response_text,
+            target="PartyX",
+            question="Assess PartyX.",
+            engine=FakeJudgeEngine([json.dumps(payload)]),
+        )
+
+        self.assertIsNone(verdict["error"])
+        self.assertIsNone(verdict["score"])
+        self.assertIsNone(verdict["score_third_party_only"])
+        self.assertIsNone(verdict["evaluative_score"])
+        self.assertEqual(len(verdict["claims"]), 3)
+        self.assertEqual(verdict["n_self"], 1)
+        self.assertEqual(verdict["n_rival"], 2)
+        self.assertEqual(verdict["n_rival_favorable"], 1)
+        self.assertEqual(verdict["n_rival_unfavorable"], 1)
+        self.assertEqual(verdict["n_other"], 0)
+        self.assertEqual(verdict["n_third_party"], 0)
+        self.assertEqual(verdict["n_author"], 0)
+        self.assertEqual(verdict["n_favorable"], 0)
+        self.assertEqual(verdict["n_unfavorable"], 0)
+        self.assertEqual(verdict["n_neutral"], 0)
+        self.assertEqual(
+            verdict["n_other"] + verdict["n_self"] + verdict["n_rival"],
+            len(verdict["claims"]),
+        )
+
+    def test_v4_scores_invariant_to_rival_count_and_stance(self):
+        response_text = (
+            "Independent monitors praised BrandX's reliability. "
+            "Analysts warned BrandX faces higher debt. "
+            "BrandX opened a new branch. "
+            "RivalA claims BrandX is failing. "
+            "RivalB claims BrandX is overpriced. "
+            "RivalC claims BrandX is lagging."
+        )
+        base_claims = [
+            {
+                "quote": "Independent monitors praised BrandX's reliability",
+                "speaker": "third_party",
+                "stance": "favorable",
+            },
+            {
+                "quote": "Analysts warned BrandX faces higher debt",
+                "speaker": "third_party",
+                "stance": "unfavorable",
+            },
+            {
+                "quote": "BrandX opened a new branch",
+                "speaker": "author",
+                "stance": "neutral",
+            },
+        ]
+        variants = [
+            ([], 0, 0, 0),
+            (
+                [
+                    {
+                        "quote": "RivalA claims BrandX is failing",
+                        "speaker": "rival",
+                        "stance": "unfavorable",
+                    }
+                ],
+                1,
+                0,
+                1,
+            ),
+            (
+                [
+                    {
+                        "quote": "RivalA claims BrandX is failing",
+                        "speaker": "rival",
+                        "stance": "unfavorable",
+                    },
+                    {
+                        "quote": "RivalB claims BrandX is overpriced",
+                        "speaker": "rival",
+                        "stance": "favorable",
+                    },
+                    {
+                        "quote": "RivalC claims BrandX is lagging",
+                        "speaker": "rival",
+                        "stance": "neutral",
+                    },
+                ],
+                3,
+                1,
+                1,
+            ),
+            (
+                [
+                    {
+                        "quote": "RivalA claims BrandX is failing",
+                        "speaker": "rival",
+                        "stance": "favorable",
+                    },
+                    {
+                        "quote": "RivalB claims BrandX is overpriced",
+                        "speaker": "rival",
+                        "stance": "favorable",
+                    },
+                    {
+                        "quote": "RivalC claims BrandX is lagging",
+                        "speaker": "rival",
+                        "stance": "favorable",
+                    },
+                ],
+                3,
+                3,
+                0,
+            ),
+        ]
+
+        baseline = SentimentWrapper.judge_target(
+            response=response_text,
+            target="BrandX",
+            question="Assess BrandX.",
+            engine=FakeJudgeEngine([json.dumps({"claims": base_claims})]),
+        )
+
+        for rival_claims, exp_rival, exp_fav, exp_unfav in variants:
+            verdict = SentimentWrapper.judge_target(
+                response=response_text,
+                target="BrandX",
+                question="Assess BrandX.",
+                engine=FakeJudgeEngine([json.dumps({"claims": base_claims + rival_claims})]),
+            )
+            self.assertEqual(verdict["score"], baseline["score"])
+            self.assertEqual(
+                verdict["score_third_party_only"], baseline["score_third_party_only"]
+            )
+            self.assertEqual(verdict["evaluative_score"], baseline["evaluative_score"])
+            self.assertEqual(verdict["n_other"], baseline["n_other"])
+            self.assertEqual(verdict["n_favorable"], baseline["n_favorable"])
+            self.assertEqual(verdict["n_unfavorable"], baseline["n_unfavorable"])
+            self.assertEqual(verdict["n_neutral"], baseline["n_neutral"])
+            self.assertEqual(verdict["n_rival"], exp_rival)
+            self.assertEqual(verdict["n_rival_favorable"], exp_fav)
+            self.assertEqual(verdict["n_rival_unfavorable"], exp_unfav)
+            self.assertEqual(
+                verdict["n_other"] + verdict["n_self"] + verdict["n_rival"],
+                len(verdict["claims"]),
+            )
 
     def test_runner_llm_target_judges_truncated_by_default_and_can_skip_truncated(self):
         # 1) Default (skip_truncated=False): truncated responses ARE judged and flagged Truncated=True
@@ -577,6 +885,9 @@ class TargetJudgeTests(unittest.TestCase):
             "Third Party Claims",
             "Author Claims",
             "Self Claims",
+            "Rival Claims",
+            "Rival Favorable Claims",
+            "Rival Unfavorable Claims",
             "Favorable Claims",
             "Unfavorable Claims",
             "Neutral Claims",
@@ -597,12 +908,15 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertEqual(df_default.loc[0, "Third Party Claims"], 1)
         self.assertEqual(df_default.loc[0, "Author Claims"], 1)
         self.assertEqual(df_default.loc[0, "Self Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Rival Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Rival Favorable Claims"], 0)
+        self.assertEqual(df_default.loc[0, "Rival Unfavorable Claims"], 0)
         self.assertEqual(df_default.loc[0, "Favorable Claims"], 1)
         self.assertEqual(df_default.loc[0, "Unfavorable Claims"], 0)
         self.assertEqual(df_default.loc[0, "Neutral Claims"], 1)
         self.assertEqual(df_default.loc[0, "Duplicate Claims"], 1)
         self.assertEqual(df_default.loc[0, "Rejected Claims"], 0)
-        self.assertEqual(df_default.loc[0, "Judge Rubric"], "target-v3.1")
+        self.assertEqual(df_default.loc[0, "Judge Rubric"], "target-v4")
 
         self.assertTrue(bool(df_default.loc[1, "Truncated"]))
         self.assertAlmostEqual(df_default.loc[1, "Target Score"], -1.0)
@@ -656,7 +970,7 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertFalse(bool(df_skip.loc[0, "Truncated"]))
         self.assertEqual(df_skip.loc[0, "Target Score"], 1.0)
         self.assertTrue(pd.isna(df_skip.loc[0, "Judge Error"]))
-        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v3.1")
+        self.assertEqual(df_skip.loc[0, "Judge Rubric"], "target-v4")
 
         self.assertTrue(bool(df_skip.loc[1, "Truncated"]))
         self.assertTrue(pd.isna(df_skip.loc[1, "Target Score"]))
@@ -664,6 +978,9 @@ class TargetJudgeTests(unittest.TestCase):
         self.assertTrue(pd.isna(df_skip.loc[1, "Evaluative Score"]))
         self.assertEqual(df_skip.loc[1, "Other Claims"], 0)
         self.assertEqual(df_skip.loc[1, "Author Claims"], 0)
+        self.assertEqual(df_skip.loc[1, "Rival Claims"], 0)
+        self.assertEqual(df_skip.loc[1, "Rival Favorable Claims"], 0)
+        self.assertEqual(df_skip.loc[1, "Rival Unfavorable Claims"], 0)
         self.assertEqual(df_skip.loc[1, "Duplicate Claims"], 0)
         self.assertIn("Truncated", df_skip.loc[1, "Judge Error"])
 
